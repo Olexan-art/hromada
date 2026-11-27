@@ -1,12 +1,12 @@
 # pvlink
 
-Peers find each other without a server, prove who they are, and talk encrypted. Used by GLLmolfar's built-in network
-(Pavutyna); nothing in it knows about crawling except the message types it carries.
+Peers find each other without a server, prove who they are, and talk encrypted. Used by GLLmolfar's built-in network;
+nothing in it knows about crawling except the message types it carries.
 
 ## What it does
 
 - **Finding each other.** On the local network by UDP broadcast (port 41817); on the internet through the public
-  Hyperswarm DHT on one topic (`SwarmLink`, holepunching). There is no server of ours.
+  Hyperswarm DHT on one topic the app names (`SwarmLink`, `swarmTopic(name)`, holepunching). There is no server of ours.
 - **Who is who.** Every device holds a credential signed by an issuer (Ed25519 over canonical JSON). A peer is known by
   its device id, never by an address. The screen never shows an IP, but a peer connected directly can still see one.
 - **The channel.** X25519 key agreement and HKDF, then XChaCha20-Poly1305 frames of JSON messages. An encrypted `hi`

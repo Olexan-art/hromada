@@ -9,8 +9,11 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import type { LanNode } from "./lan.js";
 import { utf8 } from "./util.js";
 
-/** Everyone running the network meets under this topic; who may stay is decided by the credential check, not by it. */
-export const SWARM_TOPIC = sha256(utf8("gllmolfar/pavutyna/v1"));
+/**
+ * The topic a network meets under, from its name: everyone running it joins this one; who may stay is decided by the
+ * credential check, not by it. The app names its network (pvlink 2.0: there is no default).
+ */
+export const swarmTopic = (name: string): Uint8Array => sha256(utf8(name));
 
 export interface SwarmOptions {
   /** Where `hyperswarm` is resolved from (the app's own modules when built in); default: next to this file. */
@@ -22,6 +25,7 @@ export interface SwarmOptions {
 }
 
 export class SwarmLink {
+  private topic(): Uint8Array { if (!this.o.topic || this.o.topic.length !== 32) throw new Error("SwarmLink: a 32-byte topic is required (swarmTopic(name))"); return this.o.topic; }
   private swarm: any = null;
   /** Peers met through the DHT so far (connections, not computers: one computer may come twice). */
   met = 0;
@@ -39,7 +43,7 @@ export class SwarmLink {
       this.met++;
       this.node.adopt(conn);
     });
-    const d = this.swarm.join(Buffer.from(this.o.topic ?? SWARM_TOPIC), { server: true, client: true });
+    const d = this.swarm.join(Buffer.from(this.topic()), { server: true, client: true });
     await d.flushed();
   }
 
