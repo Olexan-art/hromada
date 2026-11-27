@@ -22,6 +22,18 @@ export const LAN_PROTO = 1;
 /** The local network's meeting port: announcements only (version, device id, a TCP port). */
 export const LAN_DISCOVERY_PORT = 41817;
 const MAX_FRAME = 16 * 1024 * 1024;
+/** pvlink 3.0: before a peer has proved who it is, a frame is a hello or a proof: a few KB, never 16 MB held for a stranger. */
+const MAX_HELLO_FRAME = 16 * 1024;
+/** pvlink 3.0: a direction's key moves on (one-way) after this many frames or this long; an old key cannot read what follows. */
+export let REKEY_FRAMES = 100_000n, REKEY_MS = 5 * 60_000;
+export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames) REKEY_FRAMES = BigInt(t.frames); if (t.ms) REKEY_MS = t.ms; }
+/**
+ * What this version of the protocol adds, said in the hello and in "hi" (an older peer says nothing and gets none of it):
+ *  kdf2 - the session keys bound to the whole handshake (both devices, both challenges), not only the fresh keys
+ *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
+ *  rk1  - keys renewed during a long connection
+ */
+export const PROTO_CAPS = ["kdf2", "bin1", "rk1"] as const;
 const HANDSHAKE_MS = 10_000;
 const TAG = "pv-lan/1";
 export let PING_MS = 15_000;
@@ -53,6 +65,8 @@ export interface LanOptions {
   onUnkeep?: (peer: PeerInfo, crawlId: number) => void;
   /** The codec for packed blocks of pages (GLLmolfar: recpack). */
   blocks?: BlockCodec;
+  /** What this side adds to the 1.x protocol (default PROTO_CAPS; [] behaves as 1.x: tests of older peers). */
+  protocol?: readonly string[];
   onPages?: (peer: PeerInfo, crawlId: number, recs: unknown[]) => Promise<boolean>;
   onPagesAck?: (peer: PeerInfo, crawlId: number, batch: number, ok: boolean) => void;
   onPeers?: (peers: PeerInfo[]) => void;
@@ -87,21 +101,30 @@ export interface Wire {
   write(b: Uint8Array): unknown;
   destroy(): unknown;
   on(ev: "data", f: (d: Buffer) => void): unknown;
-  on(ev: "close" | "error", f: (e?: unknown) => void): unknown;
+  on(ev: "close" | "error" | "drain", f: (e?: unknown) => void): unknown;
   setNoDelay?(v: boolean): unknown;
 }
 
 /** Stage 3: a running crawl's state, held by its helpers so they carry it on when its computer goes (docs/PLAN-P2P.md). */
 export interface CrawlCopy { crawlId: number; origin: string; queue: { url: string; depth: number }[]; done: string[]; remaining: number; maxRps: number; at: number }
 
-type Msg = { t: "hi"; caps?: string[] } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
+type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
 
 class Conn {
   peer: PeerInfo | null = null;
   /** What the other side said it decodes (0.4.21). */
   caps: string[] = [];
   near = false;
-  private buf: Uint8Array = new Uint8Array(0);
+  /** What the other side's protocol adds (PROTO_CAPS it said in "hi"). */
+  proto: string[] = [];
+  /** pvlink 3.0: received bytes as the chunks they came in, read without copying the whole buffer at each chunk. */
+  private parts: Uint8Array[] = [];
+  private have = 0;
+  private peerX: string[] = [];
+  private sendKeyAt = 0;
+  private waiters: Array<() => void> = [];
+  private blocked = false;
+  onBlock: (c: Conn, crawlId: number, batch: number, b: Block) => void = () => {};
   private sendKey: Uint8Array | null = null;
   private recvKey: Uint8Array | null = null;
   private sendN = 0n;
@@ -121,52 +144,100 @@ class Conn {
   onMsg: (c: Conn, m: Msg) => void = () => {};
   onEnd: (c: Conn, code: LanCode) => void = () => {};
 
-  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null) {
+  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS) {
     sock.setNoDelay?.(true);
     this.hsTimer = setTimeout(() => this.end("timeout"), HANDSHAKE_MS);
     sock.on("data", (d) => this.data(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
     sock.on("close", () => this.end("closed"));
     sock.on("error", () => this.end("closed")); // the error names the address: it is not passed on
-    this.frame(utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch) })));
+    sock.on("drain", () => { this.blocked = false; const w = this.waiters.splice(0); for (const f of w) f(); });
+    // x: what this side adds; an older peer ignores the field and both sides fall back to the version it knows
+    this.frame(utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] })));
   }
 
   private frame(payload: Uint8Array) {
     if (this.ended) return;
     const head = new Uint8Array(4);
     new DataView(head.buffer).setUint32(0, payload.length);
-    this.sock.write(concat(head, payload));
+    if (this.sock.write(concat(head, payload)) === false) this.blocked = true;
   }
+  /** pvlink 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
+  drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
   private nonce(n: bigint): Uint8Array { const b = new Uint8Array(24); new DataView(b.buffer).setBigUint64(16, n); return b; }
 
   send(m: Msg) {
     if (!this.sendKey || this.ended) return;
-    this.frame(xchacha20poly1305(this.sendKey, this.nonce(this.sendN++)).encrypt(utf8(JSON.stringify(m))));
+    this.rekeyIfDue();
+    this.seal(utf8(JSON.stringify(m)));
+  }
+  private seal(pt: Uint8Array) { this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(pt)); }
+  /** A packed block as a binary frame: 0x01 | type 1 | crawl id u32 | batch u32 | codec u8 | payload (only to a bin1 peer). */
+  sendBin(crawlId: number, batch: number, b: Block) {
+    if (!this.sendKey || this.ended) return;
+    this.rekeyIfDue();
+    const head = new Uint8Array(11), v = new DataView(head.buffer);
+    head[0] = 0x01; head[1] = 1; v.setUint32(2, crawlId >>> 0); v.setUint32(6, batch >>> 0); head[10] = b.codec & 0xff;
+    this.seal(concat(head, b.payload));
+  }
+  /** rk1: after REKEY_FRAMES frames or REKEY_MS, "rk" goes under the old key and the next frames under a key derived from it. */
+  private rekeyIfDue() {
+    if (!this.ready || !this.proto.includes("rk1")) return;
+    if (this.sendN < REKEY_FRAMES && Date.now() - this.sendKeyAt < REKEY_MS) return;
+    this.seal(utf8(JSON.stringify({ t: "rk" })));
+    this.sendKey = hkdf(sha256, this.sendKey!, undefined, utf8(TAG + " rekey"), 32);
+    this.sendN = 0n; this.sendKeyAt = Date.now();
   }
 
   private data(d: Uint8Array) {
-    this.buf = this.buf.length ? concat(this.buf, d) : d;
-    while (this.buf.length >= 4 && !this.ended) {
-      const len = new DataView(this.buf.buffer, this.buf.byteOffset, 4).getUint32(0);
-      if (len > MAX_FRAME) return this.end("too_large");
-      if (this.buf.length < 4 + len) return;
-      const f = this.buf.slice(4, 4 + len);
-      this.buf = this.buf.slice(4 + len);
-      this.handle(f);
+    this.parts.push(d); this.have += d.length;
+    while (this.have >= 4 && !this.ended) {
+      const h = this.peek(4), len = new DataView(h.buffer, h.byteOffset, 4).getUint32(0);
+      if (len > (this.proved ? MAX_FRAME : MAX_HELLO_FRAME)) return this.end("too_large");
+      if (this.have < 4 + len) return;
+      this.take(4);
+      this.handle(this.take(len));
     }
+  }
+  private peek(n: number): Uint8Array {
+    if (this.parts[0].length >= n) return this.parts[0].subarray(0, n);
+    const out = new Uint8Array(n); let o = 0;
+    for (const p of this.parts) { const k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (o === n) break; }
+    return out;
+  }
+  private take(n: number): Uint8Array {
+    if (this.parts[0].length >= n) { const p = this.parts[0], out = p.slice(0, n); if (p.length === n) this.parts.shift(); else this.parts[0] = p.subarray(n); this.have -= n; return out; }
+    const out = new Uint8Array(n); let o = 0;
+    while (o < n) { const p = this.parts[0], k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (k === p.length) this.parts.shift(); else this.parts[0] = p.subarray(k); }
+    this.have -= n; return out;
   }
 
   private handle(f: Uint8Array) {
     if (!this.peerHello) return this.hello(f);
     if (!this.proved) return this.proof(f);
-    let m: Msg;
-    try { m = JSON.parse(fromUtf8(xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f))); } catch { return this.end("bad_frame"); }
+    let pt: Uint8Array, m: Msg;
+    try { pt = xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
+    if (pt[0] === 0x01) {
+      // bin1: only a peer that said it sends binary frames may, and only once the connection is open
+      if (!this.ready || !this.proto.includes("bin1") || pt.length < 11 || pt[1] !== 1) return this.end("bad_frame");
+      const v = new DataView(pt.buffer, pt.byteOffset, 11);
+      return this.onBlock(this, v.getUint32(2), v.getUint32(6), { codec: pt[10], payload: Buffer.from(pt.buffer, pt.byteOffset + 11, pt.length - 11) });
+    }
+    try { m = JSON.parse(fromUtf8(pt)); } catch { return this.end("bad_frame"); }
     if (m.t === "ping") return;
+    if (m.t === "rk") {
+      if (!this.ready || !this.proto.includes("rk1")) return this.end("bad_frame");
+      this.recvKey = hkdf(sha256, this.recvKey!, undefined, utf8(TAG + " rekey"), 32); this.recvN = 0n;
+      return;
+    }
     if (!this.ready) {
       if (m.t !== "hi") return this.end("bad_frame");
       this.ready = true;
       // 0.4.21: what the other side can decode (compressed page blocks); an older version says nothing and gets plain records
       this.caps = Array.isArray(m.caps) ? m.caps.filter((x) => typeof x === "string").slice(0, 16) : [];
+      // pvlink 3.0: what both sides add (a peer that said nothing gets the 1.x protocol)
+      this.proto = Array.isArray(m.x) ? this.mine.filter((x) => m.x!.includes(x) && this.peerX.includes(x)) : [];
+      this.sendKeyAt = Date.now();
       clearTimeout(this.hsTimer);
       this.beat = setInterval(() => { if (Date.now() - this.lastRx > PEER_SILENT_MS) this.end("timeout"); else this.send({ t: "ping" }); }, PING_MS);
       this.peer = { ...this.peerHello!.peer, near: this.near };
@@ -184,6 +255,7 @@ class Conn {
     let eph: Uint8Array, ch: Uint8Array;
     try { eph = fromB64url(h.eph); ch = fromB64url(h.ch); } catch { return this.end("bad_hello"); }
     if (eph.length !== 32 || ch.length !== 32) return this.end("bad_hello");
+    this.peerX = Array.isArray(h.x) ? h.x.filter((x: unknown) => typeof x === "string").slice(0, 16) : [];
     if (r.peer.dev === devOf(this.me)) return this.end("self");
     this.peerHello = { eph, ch, devPub: r.devPub, peer: r.peer };
     // proof of the device key: a signature over both sides' fresh keys and the other side's challenge
@@ -200,13 +272,20 @@ class Conn {
     if (!ok) return this.end("bad_proof");
     const shared = x25519.getSharedSecret(this.eph, ph.eph);
     const [lo, hi] = Buffer.compare(Buffer.from(this.ephPub), Buffer.from(ph.eph)) < 0 ? [this.ephPub, ph.eph] : [ph.eph, this.ephPub];
-    const keys = hkdf(sha256, shared, sha256(concat(lo, hi)), utf8(TAG + " keys"), 64);
     const mineFirst = lo === this.ephPub;
+    // kdf2 (both sides said it): the keys bound to the whole handshake - both fresh keys, both challenges, both devices -
+    // so a key agreed with one device can never be taken for a session with another
+    const myDev = ed25519.getPublicKey(this.me.devSeed);
+    const kdf2 = this.peerX.includes("kdf2") && this.mine.includes("kdf2");
+    const salt = kdf2
+      ? sha256(mineFirst ? concat(lo, hi, this.ch, ph.ch, myDev, ph.devPub) : concat(lo, hi, ph.ch, this.ch, ph.devPub, myDev))
+      : sha256(concat(lo, hi));
+    const keys = hkdf(sha256, shared, salt, utf8(TAG + (kdf2 ? " keys/2" : " keys")), 64);
     this.sendKey = mineFirst ? keys.slice(0, 32) : keys.slice(32);
     this.recvKey = mineFirst ? keys.slice(32) : keys.slice(0, 32);
     this.proved = true;
     // the last step: each side says so in the encrypted channel, so neither treats as open a connection the other refused
-    this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])] });
+    this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])], x: [...this.mine] });
   }
 
   end(code: LanCode) {
@@ -285,7 +364,7 @@ export class LanNode {
   adopt(s: Wire, near = false): Conn | null {
     const me = this.o.self();
     if (!me) { s.destroy(); return null; }
-    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null);
+    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, this.o.protocol ?? PROTO_CAPS);
     c.near = near;
     this.conns.add(c);
     c.onReady = (x) => {
@@ -295,6 +374,7 @@ export class LanNode {
       this.o.onPeers?.(this.peers());
     };
     c.onMsg = (x, m) => this.msg(x, m);
+    c.onBlock = (x, crawlId, batch, b) => this.block(x, crawlId, batch, b);
     c.onEnd = (x, code) => {
       this.conns.delete(x);
       if (code !== "closed" && code !== "duplicate") { this.refused.push(code); if (this.refused.length > 20) this.refused.shift(); }
@@ -304,6 +384,14 @@ export class LanNode {
       for (const [id, a] of this.serving) if (id.startsWith(x.peer?.dev + "|")) { a.abort(); this.serving.delete(id); }
     };
     return c;
+  }
+
+  /** A packed block that came as a binary frame: decoded and handed on like any batch of pages, then acknowledged. */
+  private block(c: Conn, crawlId: number, batch: number, b: Block) {
+    let recs: unknown[] = [];
+    try { recs = this.o.blocks ? this.o.blocks.decode(b) : []; } catch { recs = []; }
+    if (!recs.length) { c.send({ t: "pagesAck", crawlId, batch, ok: false }); return; }
+    this.msg(c, { t: "pages", crawlId, batch, recs });
   }
 
   private msg(c: Conn, m: Msg) {
@@ -316,7 +404,11 @@ export class LanNode {
       m = { t: "pages", crawlId: m.crawlId, batch: m.batch, recs };
     }
     if (m.t === "pages") { const p = this.o.onPages ? this.o.onPages(c.peer!, Number(m.crawlId), Array.isArray(m.recs) ? m.recs : []) : Promise.resolve(false); void p.catch(() => false).then((ok) => c.send({ t: "pagesAck", crawlId: m.crawlId, batch: m.batch, ok })); return; }
-    if (m.t === "pagesAck") { this.o.onPagesAck?.(c.peer!, Number(m.crawlId), Number(m.batch), !!m.ok); return; }
+    if (m.t === "pagesAck") {
+      const k = c.peer!.dev + "|" + Number(m.crawlId) + "#" + Number(m.batch);
+      this.acks.get(k)?.(!!m.ok); this.acks.delete(k);
+      this.o.onPagesAck?.(c.peer!, Number(m.crawlId), Number(m.batch), !!m.ok); return;
+    }
     if (m.t === "page") { const r = this.running.get(m.id); if (r && r.conn === c) { r.n++; r.onPage(m.rec); } return; }
     if (m.t === "end") { const r = this.running.get(m.id); if (r && r.conn === c) { this.running.delete(m.id); r.resolve({ n: m.n, code: m.code }); } return; }
     if (m.t === "cancel") { const k = c.peer!.dev + "|" + m.id; this.serving.get(k)?.abort(); this.serving.delete(k); return; }
@@ -350,7 +442,41 @@ export class LanNode {
   sendUnkeep(dev: string, crawlId: number): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "unkeep", crawlId }); return true; }
   sendKeep(dev: string, copy: CrawlCopy): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "keep", copy }); return true; }
   /** 0.4.21: a compressed block as it is kept, to a peer that decodes it (see codecFor); false when it cannot be sent. */
-  sendBlock(dev: string, crawlId: number, batch: number, b: Block): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "pagesZ", crawlId, batch, codec: b.codec, z: b.payload.toString("base64") }); return true; }
+  sendBlock(dev: string, crawlId: number, batch: number, b: Block): boolean {
+    const c = this.byDev.get(dev); if (!c || !c.open) return false;
+    if (c.proto.includes("bin1")) c.sendBin(crawlId, batch, b); else c.send({ t: "pagesZ", crawlId, batch, codec: b.codec, z: b.payload.toString("base64") });
+    return true;
+  }
+  private acks = new Map<string, (ok: boolean) => void>();
+  /**
+   * pvlink 3.0: a run of blocks to a peer, `window` of them in flight at once (one at a time waited a round trip per
+   * block: 0.6 MB/s at 50 ms; eight in flight, 4.3 MB/s), each acknowledged; the socket's backpressure is respected.
+   * `plain` turns a block into records for a peer that does not decode its codec. Resolves with each block's answer.
+   */
+  async sendBlocks(dev: string, crawlId: number, first: number, blocks: Block[], o: { window?: number; timeoutMs?: number; plain?: (b: Block) => unknown[] | null } = {}): Promise<boolean[]> {
+    const out = new Array<boolean>(blocks.length).fill(false), win = Math.max(1, o.window ?? 8);
+    let next = 0;
+    const one = async (i: number): Promise<void> => {
+      const c = this.byDev.get(dev); if (!c || !c.open) return;
+      const batch = first + i, k = dev + "|" + crawlId + "#" + batch, b = blocks[i];
+      const ok = await new Promise<boolean>((res) => {
+        const t = setTimeout(() => { this.acks.delete(k); res(false); }, o.timeoutMs ?? 30_000);
+        this.acks.set(k, (v) => { clearTimeout(t); res(v); });
+        // plain: records for a peer that cannot decode this block's codec; null sends the block as it is (a block that
+        // cannot be turned into records is not sent: its answer is false)
+        let recs: unknown[] | null = null, broken = false;
+        try { recs = o.plain ? o.plain(b) : null; } catch { broken = true; }
+        const sent = !broken && (recs ? this.sendPages(dev, crawlId, batch, recs) : this.sendBlock(dev, crawlId, batch, b));
+        if (!sent) { clearTimeout(t); this.acks.delete(k); res(false); }
+      });
+      out[i] = ok;
+      await c.drained();
+    };
+    await Promise.all(Array.from({ length: Math.min(win, blocks.length) }, async () => { while (next < blocks.length) await one(next++); }));
+    return out;
+  }
+  /** The protocol additions a connected peer shares with this one (PROTO_CAPS). */
+  protoOf(dev: string): string[] { return this.byDev.get(dev)?.proto ?? []; }
   capsOf(dev: string): string[] { return this.byDev.get(dev)?.caps ?? []; }
   sendPages(dev: string, crawlId: number, batch: number, recs: unknown[]): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "pages", crawlId, batch, recs }); return true; }
 
