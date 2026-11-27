@@ -6,6 +6,8 @@
 // Addresses (the owner: "hide the IPs, make them hard to find"): a peer's address lives in its socket and nowhere else.
 // Peers are known by device id; no event, error, status or log line this module produces carries an address.
 import dgram from "node:dgram";
+import { closeSync, existsSync, ftruncateSync, fstatSync, openSync, readSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
 import net from "node:net";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
@@ -32,8 +34,14 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  kdf2 - the session keys bound to the whole handshake (both devices, both challenges), not only the fresh keys
  *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
  *  rk1  - keys renewed during a long connection
+ *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
  */
-export const PROTO_CAPS = ["kdf2", "bin1", "rk1"] as const;
+export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1"] as const;
+/** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
+export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
+/** What a file transfer came to. */
+export interface FileResult { ok: boolean; code?: string; bytes: number; resumedFrom: number; ms: number }
+const MAX_FILE_CHUNK = 1024 * 1024;
 const HANDSHAKE_MS = 10_000;
 const TAG = "pv-lan/1";
 export let PING_MS = 15_000;
@@ -70,6 +78,21 @@ export interface LanOptions {
   onPages?: (peer: PeerInfo, crawlId: number, recs: unknown[]) => Promise<boolean>;
   onPagesAck?: (peer: PeerInfo, crawlId: number, batch: number, ok: boolean) => void;
   onPeers?: (peers: PeerInfo[]) => void;
+  /**
+   * pvlink 3.1: a file offered by a peer. Return the path to write it to (this computer decides it: the sender's name is
+   * only a hint, see safeName), or null to refuse. A partial file already at that path is resumed from where it ends.
+   */
+  onFileOffer?: (peer: PeerInfo, meta: FileMeta) => string | null;
+  /** The file has arrived whole and its SHA-256 matches (ok), or it did not (the partial file is left for a resume). */
+  onFile?: (peer: PeerInfo, meta: FileMeta, path: string, ok: boolean) => void;
+  /** The largest file accepted, in bytes (20 GB). */
+  maxFileBytes?: number;
+}
+
+/** A file name from a sender, made safe to use as a name (never a path): letters, digits, dot, dash, underscore. */
+export function safeName(name: string): string {
+  const n = String(name).split(/[\\/]/).pop()!.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120);
+  return n || "file";
 }
 
 /** Why a connection was refused or ended: codes only, never an address. */
@@ -108,7 +131,7 @@ export interface Wire {
 /** Stage 3: a running crawl's state, held by its helpers so they carry it on when its computer goes (docs/PLAN-P2P.md). */
 export interface CrawlCopy { crawlId: number; origin: string; queue: { url: string; depth: number }[]; done: string[]; remaining: number; maxRps: number; at: number }
 
-type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
+type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "fileOffer"; f: FileMeta } | { t: "fileReply"; id: number; ok: boolean; have?: number; code?: string } | { t: "fileAck"; id: number; i: number } | { t: "fileEnd"; id: number } | { t: "fileDone"; id: number; ok: boolean } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
 
 class Conn {
   peer: PeerInfo | null = null;
@@ -125,6 +148,15 @@ class Conn {
   private waiters: Array<() => void> = [];
   private blocked = false;
   onBlock: (c: Conn, crawlId: number, batch: number, b: Block) => void = () => {};
+  onFileChunk: (c: Conn, id: number, index: number, data: Uint8Array) => void = () => {};
+  /** A file chunk as a binary frame: 0x01 | type 2 | transfer id u32 | chunk index u32 | data (only to a file1 peer). */
+  sendFileChunk(id: number, index: number, data: Uint8Array) {
+    if (!this.sendKey || this.ended) return;
+    this.rekeyIfDue();
+    const head = new Uint8Array(10), v = new DataView(head.buffer);
+    head[0] = 0x01; head[1] = 2; v.setUint32(2, id >>> 0); v.setUint32(6, index >>> 0);
+    this.seal(concat(head, data));
+  }
   private sendKey: Uint8Array | null = null;
   private recvKey: Uint8Array | null = null;
   private sendN = 0n;
@@ -219,6 +251,11 @@ class Conn {
     this.lastRx = Date.now();
     if (pt[0] === 0x01) {
       // bin1: only a peer that said it sends binary frames may, and only once the connection is open
+      if (pt[1] === 2) {
+        if (!this.ready || !this.proto.includes("file1") || pt.length < 10) return this.end("bad_frame");
+        const w = new DataView(pt.buffer, pt.byteOffset, 10);
+        return this.onFileChunk(this, w.getUint32(2), w.getUint32(6), pt.subarray(10));
+      }
       if (!this.ready || !this.proto.includes("bin1") || pt.length < 11 || pt[1] !== 1) return this.end("bad_frame");
       const v = new DataView(pt.buffer, pt.byteOffset, 11);
       return this.onBlock(this, v.getUint32(2), v.getUint32(6), { codec: pt[10], payload: Buffer.from(pt.buffer, pt.byteOffset + 11, pt.length - 11) });
@@ -375,6 +412,7 @@ export class LanNode {
     };
     c.onMsg = (x, m) => this.msg(x, m);
     c.onBlock = (x, crawlId, batch, b) => this.block(x, crawlId, batch, b);
+    c.onFileChunk = (x, id, i, data) => this.fileChunk(x, id, i, data);
     c.onEnd = (x, code) => {
       this.conns.delete(x);
       if (code !== "closed" && code !== "duplicate") { this.refused.push(code); if (this.refused.length > 20) this.refused.shift(); }
@@ -382,6 +420,7 @@ export class LanNode {
       // the creator's side: a task out with this helper ends now, so its addresses go back at once
       for (const [id, r] of this.running) if (r.conn === x) { this.running.delete(id); r.resolve({ n: r.n, code: "gone" }); }
       for (const [id, a] of this.serving) if (id.startsWith(x.peer?.dev + "|")) { a.abort(); this.serving.delete(id); }
+      for (const [k, r] of this.incoming) if (r.conn === x) { try { closeSync(r.fd); } catch { /* closed */ } this.incoming.delete(k); }
     };
     return c;
   }
@@ -394,7 +433,100 @@ export class LanNode {
     this.msg(c, { t: "pages", crawlId, batch, recs });
   }
 
+  // ---------- pvlink 3.1: files ----------
+  private incoming = new Map<string, { conn: Conn; meta: FileMeta; path: string; fd: number }>();
+  private fileWaits = new Map<string, (m: any) => void>();
+  private nextFileId = 1;
+  private fileMsg(c: Conn, m: Msg): boolean {
+    const dev = c.peer!.dev;
+    if (m.t === "fileOffer") {
+      const f = m.f, max = this.o.maxFileBytes ?? 20 * 1024 ** 3;
+      const ok = f && Number.isInteger(f.id) && Number.isSafeInteger(f.size) && f.size >= 0 && f.size <= max && Number.isInteger(f.chunk) && f.chunk > 0 && f.chunk <= MAX_FILE_CHUNK && /^[0-9a-f]{64}$/.test(String(f.sha256));
+      if (!ok) { c.send({ t: "fileReply", id: Number(f?.id), ok: false, code: f && f.size > max ? "too_large" : "bad_offer" }); return true; }
+      const meta: FileMeta = { id: f.id, name: String(f.name ?? "").slice(0, 300), mime: String(f.mime ?? "").slice(0, 100), size: f.size, sha256: f.sha256, chunk: f.chunk };
+      const path = this.o.onFileOffer?.(c.peer!, meta) ?? null;
+      if (!path) { c.send({ t: "fileReply", id: f.id, ok: false, code: "refused" }); return true; }
+      const fd = openSync(path, existsSync(path) ? "r+" : "w+");
+      // a partial file from an earlier try is resumed at its last whole chunk
+      const have = Math.min(Math.floor(fstatSync(fd).size / meta.chunk) * meta.chunk, meta.size);
+      ftruncateSync(fd, have);
+      this.incoming.set(dev + "|" + f.id, { conn: c, meta, path, fd });
+      c.send({ t: "fileReply", id: f.id, ok: true, have });
+      return true;
+    }
+    if (m.t === "fileEnd") {
+      const k = dev + "|" + m.id, r = this.incoming.get(k);
+      if (!r) { c.send({ t: "fileDone", id: m.id, ok: false }); return true; }
+      this.incoming.delete(k);
+      // the whole file, read back, against the checksum the sender gave
+      const h = createHash("sha256"), buf = Buffer.alloc(1024 * 1024);
+      let size = 0;
+      for (let at = 0, n; (n = readSync(r.fd, buf, 0, buf.length, at)) > 0; at += n) { h.update(buf.subarray(0, n)); size += n; }
+      closeSync(r.fd);
+      const ok = size === r.meta.size && h.digest("hex") === r.meta.sha256;
+      c.send({ t: "fileDone", id: m.id, ok });
+      this.o.onFile?.(c.peer!, r.meta, r.path, ok);
+      return true;
+    }
+    if (m.t === "fileReply" || m.t === "fileDone") { const w = this.fileWaits.get(dev + "|" + m.t + "|" + m.id); if (w) { this.fileWaits.delete(dev + "|" + m.t + "|" + m.id); w(m); } return true; }
+    if (m.t === "fileAck") { const w = this.fileWaits.get(dev + "|ack|" + m.id + "|" + m.i); if (w) { this.fileWaits.delete(dev + "|ack|" + m.id + "|" + m.i); w(m); } return true; }
+    return false;
+  }
+  private fileChunk(c: Conn, id: number, i: number, data: Uint8Array) {
+    const r = this.incoming.get(c.peer!.dev + "|" + id);
+    if (!r || r.conn !== c) return;
+    const at = i * r.meta.chunk;
+    if (at + data.length > r.meta.size || data.length > r.meta.chunk) { try { closeSync(r.fd); } catch { /* closed */ } this.incoming.delete(c.peer!.dev + "|" + id); return; }
+    writeSync(r.fd, data, 0, data.length, at);
+    c.send({ t: "fileAck", id, i });
+  }
+  private waitFile(key: string, ms: number): Promise<any> {
+    return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
+  }
+  /**
+   * pvlink 3.1: a file of any kind to a peer that takes files (file1): offered first (the peer decides where it goes, or
+   * refuses), then sent in chunks with `window` in flight, each acknowledged, resumed where an earlier try ended, and
+   * checked whole by the peer at the end.
+   */
+  async sendFile(dev: string, src: string, o: { name?: string; mime?: string; chunk?: number; window?: number; timeoutMs?: number } = {}): Promise<FileResult> {
+    const t0 = Date.now(), c = this.byDev.get(dev), timeout = o.timeoutMs ?? 30_000;
+    const done = (ok: boolean, code?: string, bytes = 0, resumedFrom = 0): FileResult => ({ ok, ...(code ? { code } : {}), bytes, resumedFrom, ms: Date.now() - t0 });
+    if (!c || !c.open) return done(false, "gone");
+    if (!c.proto.includes("file1")) return done(false, "unsupported");
+    const chunk = Math.min(MAX_FILE_CHUNK, Math.max(16 * 1024, o.chunk ?? MAX_FILE_CHUNK));
+    const fd = openSync(src, "r");
+    try {
+      const size = fstatSync(fd).size, h = createHash("sha256"), buf = Buffer.alloc(chunk);
+      for (let at = 0, n; (n = readSync(fd, buf, 0, chunk, at)) > 0; at += n) h.update(buf.subarray(0, n));
+      const id = this.nextFileId++;
+      const meta: FileMeta = { id, name: o.name ?? src.split(/[\\/]/).pop()!, mime: o.mime ?? "application/octet-stream", size, sha256: h.digest("hex"), chunk };
+      const reply = this.waitFile(dev + "|fileReply|" + id, timeout);
+      c.send({ t: "fileOffer", f: meta });
+      const r = await reply;
+      if (!r) return done(false, "timeout");
+      if (!r.ok) return done(false, r.code || "refused");
+      const from = Math.floor((Number(r.have) || 0) / chunk), total = Math.ceil(size / chunk), win = Math.max(1, o.window ?? 16);
+      let next = from, failed = false, sent = 0;
+      const one = async (i: number) => {
+        const data = Buffer.alloc(Math.min(chunk, size - i * chunk));
+        readSync(fd, data, 0, data.length, i * chunk);
+        const ack = this.waitFile(dev + "|ack|" + id + "|" + i, timeout);
+        c.sendFileChunk(id, i, data);
+        if (!(await ack)) { failed = true; return; }
+        sent += data.length;
+        await c.drained();
+      };
+      await Promise.all(Array.from({ length: Math.min(win, Math.max(0, total - from)) }, async () => { while (!failed && next < total && c.open) await one(next++); }));
+      if (failed || !c.open) return done(false, c.open ? "timeout" : "gone", sent, from * chunk);
+      const fin = this.waitFile(dev + "|fileDone|" + id, timeout);
+      c.send({ t: "fileEnd", id });
+      const d = await fin;
+      return done(!!d?.ok, d ? (d.ok ? undefined : "checksum") : "timeout", sent, from * chunk);
+    } finally { closeSync(fd); }
+  }
+
   private msg(c: Conn, m: Msg) {
+    if (m.t.startsWith("file") && this.fileMsg(c, m)) return;
     if (m.t === "unkeep") { if (Number.isInteger(m.crawlId)) this.o.onUnkeep?.(c.peer!, m.crawlId); return; }
     if (m.t === "keep") { if (m.copy && Array.isArray(m.copy.queue) && Array.isArray(m.copy.done)) this.o.onKeep?.(c.peer!, m.copy); return; }
     if (m.t === "pagesZ") {
@@ -454,7 +586,7 @@ export class LanNode {
    * `plain` turns a block into records for a peer that does not decode its codec. Resolves with each block's answer.
    */
   async sendBlocks(dev: string, crawlId: number, first: number, blocks: Block[], o: { window?: number; timeoutMs?: number; plain?: (b: Block) => unknown[] | null } = {}): Promise<boolean[]> {
-    const out = new Array<boolean>(blocks.length).fill(false), win = Math.max(1, o.window ?? 8);
+    const out = new Array<boolean>(blocks.length).fill(false), win = Math.max(1, o.window ?? 32);
     let next = 0;
     const one = async (i: number): Promise<void> => {
       const c = this.byDev.get(dev); if (!c || !c.open) return;

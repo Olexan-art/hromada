@@ -43,6 +43,29 @@ Measured with `bench/transfer.ts` on 200 packed blocks of real pages (6.3 MB):
 
 Next: blocks signed by the crawl's owner (a manifest), so a run can be fetched from several keepers at once.
 
+## 3.1: files of any kind
+
+Audio, video, images, documents: `sendFile(dev, path)` offers a file (name, type, size, SHA-256). The receiver's
+`onFileOffer` decides where it goes or refuses; the sender's name is a hint only (`safeName`), never a path. The file then
+goes in 1 MB chunks as binary frames, sixteen in flight, each acknowledged. A partial file at the receiver's path is
+resumed from its last whole chunk. At the end the receiver reads the whole file back against the SHA-256 (`onFile`
+says ok or not). A 1.x peer says nothing of `file1`, and the sender is told `unsupported`.
+
+Measured with `bench/files.ts` (a local proxy holds every byte 25 ms each way):
+
+| File | Link | Chunk, window | Speed |
+|---|---|---|---|
+| 100 MB | this machine | 256 KB, 8 | 63.5 MB/s |
+| 100 MB | 50 ms round trip | 256 KB, 1 | 4.0 MB/s |
+| 100 MB | 50 ms round trip | 256 KB, 8 | 20.8 MB/s |
+| 100 MB | 50 ms round trip | 1 MB, 16 (the default) | 59.2 MB/s |
+| 5.7 MB video | 50 ms round trip | 1 MB, 8 | 20.5 MB/s (the file fits in one window) |
+
+The framing costs 0.1 %: 1.000 bytes on the wire per byte of file.
+
+Blocks of pages, `sendBlocks` at 50 ms (`bench/transfer.ts`, 400 blocks, 12.4 MB): 4.0 MB/s with 8 in flight,
+15.2 MB/s with 32 (the default), 27 MB/s with 64.
+
 ## Packed blocks
 
 The protocol does not pack records itself. The app hands it a codec:
