@@ -1,6 +1,6 @@
 {
   "name": "hromada",
-  "version": "5.3.0",
+  "version": "5.3.1",
   "type": "module",
   "description": "Zero-server encrypted P2P mesh for Node.js and AI agents: Noise XX, AES-256-GCM, invites, RPC, streams, multi-peer files, MCP over the mesh.",
   "license": "Apache-2.0",
@@ -18,32 +18,39 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./hyperswarm": {
       "types": "./dist/swarm.d.ts",
-      "import": "./dist/swarm.js"
+      "import": "./dist/swarm.js",
+      "default": "./dist/swarm.js"
     },
     "./testing": {
       "types": "./dist/testing.d.ts",
-      "import": "./dist/testing.js"
+      "import": "./dist/testing.js",
+      "default": "./dist/testing.js"
     },
     "./package.json": "./package.json",
     "./relay": {
       "types": "./dist/relay.d.ts",
-      "import": "./dist/relay.js"
+      "import": "./dist/relay.js",
+      "default": "./dist/relay.js"
     },
     "./mesh": {
       "types": "./dist/mesh.d.ts",
-      "import": "./dist/mesh.js"
+      "import": "./dist/mesh.js",
+      "default": "./dist/mesh.js"
     },
     "./mcp": {
       "types": "./dist/mcp.d.ts",
-      "import": "./dist/mcp.js"
+      "import": "./dist/mcp.js",
+      "default": "./dist/mcp.js"
     },
     "./drop": {
       "types": "./dist/drop.d.ts",
-      "import": "./dist/drop.js"
+      "import": "./dist/drop.js",
+      "default": "./dist/drop.js"
     }
   },
   "files": [
