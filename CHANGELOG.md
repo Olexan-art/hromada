@@ -3,6 +3,16 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.4.0 - 2026-11-28
+
+- Layers: `lan.ts` (850 lines) split by responsibility - `proto` (constants, options, codes, timings), `checks` (every
+  message checked at the edge), `cred` (credentials), `conn` (framing, handshake, encryption, rekey, work budget),
+  `files` (file transfer, `FileService`), `lan` (the node). `LanNode` keeps its whole API; the public names are the same.
+- The application layer: `node.handle(type, check, on)` registers an application message type (a body that does not fit
+  ends the connection; a peer without the handler ignores it) and `node.sendMsg(dev, type, body)` sends one. The library's
+  own types cannot be taken. GLLmolfar's crawl messages (task, pages, keep) still live in `lan.ts`; new ones use `handle`.
+- No change on the wire.
+
 ## 3.3.0 - 2026-11-28
 
 - `PvlinkError` with a stable `code`; the code types `FileCode` and `TaskCode`; no `any` left in the sources.

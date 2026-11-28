@@ -50,3 +50,23 @@ test("timings belong to the node: A's short heartbeat and silence limit are A's 
   // B says nothing for 150 ms: A ends the connection by its own limit; B was never told to shorten anything
   assert.ok(await until(() => A.refused.includes("timeout")));
 });
+
+test("an application's own message type: checked by its own check, ignored by a peer without it, refused when it does not fit", async (t) => {
+  const got: unknown[] = [];
+  const { A, B } = joined();
+  t.after(async () => { await A.stop(); await B.stop(); });
+  B.handle("gm-hello", (m) => typeof m.text === "string" && (m.text as string).length < 100, (_p, m) => got.push(m.text));
+  assert.ok(await until(() => A.peers().length === 1 && B.peers().length === 1));
+  const dev = A.peers()[0].dev, back = B.peers()[0].dev;
+  assert.equal(A.sendMsg(dev, "gm-hello", { text: "hi" }), true);
+  assert.ok(await until(() => got.length === 1));
+  assert.deepEqual(got, ["hi"]);
+  assert.equal(B.sendMsg(back, "gm-hello", { text: "A has no handler" }), true);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(A.peers().length, 1, "a type without a handler is ignored");
+  assert.throws(() => A.sendMsg(dev, "pages", {}), /pvlink's own/);
+  assert.throws(() => B.handle("task", () => true, () => {}), /pvlink's own/);
+  assert.throws(() => B.handle("Bad Type", () => true, () => {}), /lower case/);
+  A.sendMsg(dev, "gm-hello", { text: 5 });
+  assert.ok(await until(() => B.refused.includes("bad_frame")), "a body that does not fit ends the connection");
+});
