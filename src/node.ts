@@ -253,7 +253,8 @@ export class PeerNode {
     if (!s) return reply({ ok: false, code: "no_method" });
     let fits = false; try { fits = s.check(m.b); } catch { fits = false; }
     if (!fits) return reply({ ok: false, code: "bad_request" });
-    try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch { reply({ ok: false, code: "failed" }); }
+    // 5.0: a HromadaError's code goes back as it is (refused, busy...); anything else thrown is "failed" (no message leaks)
+    try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch (e) { reply({ ok: false, code: e instanceof HromadaError && /^[a-z_]{1,32}$/.test(e.code) ? e.code : "failed" }); }
   }
   /**
    * Calls a method on a connected peer and resolves with its answer. Rejects with a HromadaError: `gone` (not connected, or

@@ -1,22 +1,25 @@
-# pvlink wire protocol
+# hromada wire protocol
 
-Version of this document: the protocol as pvlink 4.0 speaks it. The wire protocol is `pv-lan/1`; the additions of
-3.0 and 3.1 are negotiated on top of it (below). Package versions and protocol versions are different numbers.
+Version of this document: the protocol as hromada 5.0 speaks it. The wire protocol is `pv-lan/1` (the name the library had
+before 5.0, pvlink, stays on the wire so that peers of every version meet); the additions since 3.0 are negotiated on top of
+it (section 7). Package versions and protocol versions are different numbers.
 
 ## 1. Transports and discovery
 
 **Relay (3.9).** Where neither the local network nor holepunching works, two nodes open TCP to a relay and send 64 hex
-characters - the room, SHA-256 of their two device ids sorted and an optional secret - and a newline; when the second
-client of a room comes, the relay sends both `OK\n` (4.0.1) and joins them byte for byte; each starts its pvlink handshake
+characters - the room, hex SHA-256 of `"pvlink-relay" 0x00 dev_lo 0x00 dev_hi 0x00 secret` (the two device ids sorted; hromada/mesh uses its secret) - and a newline; when the second
+client of a room comes, the relay sends both `OK\n` (4.0.1) and joins them byte for byte; each starts its handshake
 only after OK.
 
 A connection is any ordered, reliable byte stream (`Wire`): a TCP socket on the local network, or a Hyperswarm stream
-(Noise-encrypted by Hyperswarm itself; pvlink adds its own layer on top regardless).
+(Noise-encrypted by Hyperswarm itself; hromada adds its own layer on top regardless).
 
 **Local network.** Each node binds UDP port 41817 and broadcasts, every 3 s, the JSON datagram
 `{"p":"pv-lan","v":1,"d":<device id>,"port":<tcp port>}`. A node that hears a device id greater than its own, not yet
 connected, dials it (so one connection results). The datagram is unauthenticated and unencrypted; it is a hint to dial,
-nothing in it is trusted.
+nothing in it is trusted. With a private beacon (4.1) `d` is a token that changes every minute, HMAC-SHA256 of the device
+id and the minute (5.0: keyed by a secret the members share; before, by the issuers' public keys). 5.0: a peer connected
+directly is not dialled again; one connected only through a relay or the DHT is (see `lk1`).
 
 **Internet.** Nodes join one Hyperswarm topic: `swarmTopic(name)` = SHA-256 of the UTF-8 name the application chooses.
 
@@ -99,7 +102,7 @@ Plaintext is either JSON (a message, section 6) or binary, starting with `0x01`:
 
 | Type | Layout | Requires |
 |---|---|---|
-| 1, block | `0x01 | 1 | crawlId u32 | batch u32 | codec u8 | payload` | bin1 |
+| 1, block | `0x01 | 1 | tag u32 | seq u32 | codec u8 | payload` (an application layer names what tag and seq mean) | bin1 |
 | 2, file chunk | `0x01 | 2 | transfer id u32 | chunk index u32 | data` | file1 |
 
 **aead2 (3.7, both hellos list it):** the same keys and counters seal frames with AES-256-GCM (node:crypto; hardware-accelerated,
@@ -109,9 +112,9 @@ A binary frame before the connection is open ends it. A binary type this version
 
 ## 6. Messages
 
-Every JSON message is an object with a string `t`. The core node (`PeerNode`) knows `hi`, `ping`, `rk` and the file
-messages; the crawl layer (`LanNode`) adds `task` … `unkeep`; an application adds its own with `handle` (unknown types are
-ignored by a peer without a handler). **3.1.1:** a known `t` whose fields do not fit its shape ends the
+Every JSON message is an object with a string `t`. The core node (`PeerNode`) knows the types below; applications may
+layer their own message types with `handle` (unknown types are ignored by a peer without a handler). hromada/mesh uses
+`pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`. **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
 
 | t | Fields | Meaning |
@@ -119,15 +122,6 @@ connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the
 | hi | caps?: string[], x?: string[] | opens the connection |
 | ping | | heartbeat, every 15 s; 45 s without any frame ends the connection |
 | rk | | rekey (rk1) |
-| task | task: { id ≤200 chars, crawlId?, origin, urls ≤100 000 of { url, depth }, maxRps, profile?, robotsTxt? } | work for a helper |
-| page | id, rec | one result of a task |
-| end | id, n, code? | a task ended (`busy`, `failed`, `refused`, `duplicate`) |
-| cancel | id | stop a task |
-| pages | crawlId, batch, recs ≤1 000 000 | records for one of the receiver's crawls |
-| pagesZ | crawlId, batch, codec < 256, z (base64) | a packed block, for a peer without bin1 |
-| pagesAck | crawlId, batch, ok | the answer to pages, pagesZ or a block frame |
-| keep | copy: { crawlId, origin, queue, done, remaining, maxRps, at } | a crawl's standby copy |
-| unkeep | crawlId | the copy is not needed |
 | fileOffer | f: { id u32, name, mime, size, sha256, chunk ≤1 MiB } | file1 |
 | fileReply | id, ok, have?, code? | `refused`, `too_large`, `bad_offer`, `exists`, `bad_path`, `no_space`, `busy`, `duplicate`, `io` |
 | fileAck | id, i | chunk i written |
@@ -135,10 +129,9 @@ connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the
 | fileDone | id, ok | size and SHA-256 matched, the file is in place |
 
 Two connections to one peer (both dialled at once): both sides keep the one whose two challenges, sorted and joined, are
-the smaller, and close the other (`duplicate`). A credential is checked again with every heartbeat: past its `exp`, or
+the smaller, and close the other (`duplicate`). 5.0, when both connections are `lk1`: first the better link (direct,
+then DHT, then other, then relay) - both ends of a connection see the same kind - then the challenges. A credential is checked again with every heartbeat: past its `exp`, or
 revoked by the application (`isRevoked`), the connection ends (`expired`, `revoked`).
-
-A task is identified by the peer and its id together; a second task with an active id is answered `duplicate`.
 
 ## 7. Additions (caps in `x`)
 
@@ -155,9 +148,10 @@ A task is identified by the peer and its id together; a second task with an acti
 | (bye) | 4.1 | `bye`: the peer is closing; in-flight work ends at once (a type older peers ignore) |
 | rpc1 | 3.9 | `rpc` {id, m, b} and `rpcr` {id, ok, b?, code?}: a call and its answer |
 | aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
+| lk1 | 5.0 | duplicates are ranked by link type first (no new message: only the rule in section 6) |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
-(`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.
+(`old_peer`). Reserved prefixes: `x-` for experiments, `pvm-` for hromada/mesh.
 
 ## 8. Files (file1)
 
@@ -172,12 +166,14 @@ path, and answers `fileDone`. A part that does not match is removed.
 ## 9. Refusal codes
 
 `bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
-`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages), `revoked`. None of them, and no event the library emits, carries an address.
+`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages), `revoked`.
+5.0: an rpc answer (`rpcr`, `ok: false`) carries the handler's own code when it threw a HromadaError (`refused`...), else
+`failed`. None of them, and no event the library emits, carries an address.
 
 ## 10. Known limits (to be addressed)
 
-- The open hello, hs2 included, is in the clear: a passive observer sees the credentials. The private hello (3.6) removes
-  that and is turned on once the telemetry shows no older peers (it refuses peers without hs2).
-- The LAN announcement carries the device id in the clear. Planned: a rotating token.
+- The open hello, hs2 included, is in the clear: a passive observer sees the credentials. The private hello (3.6) hides
+  them from passive observers (it refuses peers without hs2); an active prober still learns a listening node's
+  credential, as the responder of Noise XX sends it before it knows who the initiator is.
 - Revocation is the application's list (`isRevoked`), checked at the handshake and with every heartbeat, as `exp` is; no
   revocation list travels in the protocol yet.

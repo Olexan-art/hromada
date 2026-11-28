@@ -46,7 +46,9 @@
     "SECURITY.md",
     "CHANGELOG.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "AGENTS.md",
+    "llms.txt"
   ],
   "sideEffects": false,
   "engines": {

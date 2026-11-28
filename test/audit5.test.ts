@@ -190,3 +190,44 @@ test("A8: a dial that finishes after stop() leaves no connection on the stopped 
   assert.deepEqual([A.peers().length, B.peers().length], [0, 0], "nobody is left connected");
   assert.equal(await B.connect("127.0.0.1", A.port), null, "a stopped node does not dial");
 });
+
+test("A9: a leaked invite cannot enroll a key the mesh already knows (renaming that member, tying the holder's keys to it)", async (t) => {
+  const d = tmp(t), ms: Mesh[] = []; t.after(stopAll(ms));
+  const S = await createMesh({ dir: join(d, "s"), name: "server", ...fast }); ms.push(S);
+  const L = await joinMesh(S.createInvite({ addrs: [`127.0.0.1:${S.port}`] }), { dir: join(d, "l"), name: "laptop", ...fast }); ms.push(L);
+  const x = decodeInvite(S.createInvite({ addrs: [`127.0.0.1:${S.port}`] }));
+  const { createHash } = await import("node:crypto");
+  const dev = b64url(ed25519.getPublicKey(x.seed)), owner = createHash("sha256").update("pvm-invite:" + dev).digest("hex").slice(0, 32);
+  const g = new PeerNode({ self: () => ({ cred: b64url(utf8(canonicalJson({ v: 2, owner, dev, kem: b64url(new Uint8Array(32)), name: "~invite", exp: x.exp }))), csig: b64url(x.csig), devSeed: x.seed }), issuers: [x.issuer], discoveryPort: 0 });
+  t.after(() => g.stop()); await g.start();
+  assert.ok(await g.connect("127.0.0.1", S.port));
+  for (const target of [L.dev, S.dev]) await assert.rejects(g.call(S.dev, "pvm-enroll", { dev: target, name: "evil" }), /refused/);
+  assert.ok(await until(() => S.members().some((m) => m.name === "laptop")), "the member keeps its name");
+});
+
+test("A10: a man in the middle who cuts hs2 and kdf2 from both clear hellos gets no session: bad_hello, nobody connected", async (t) => {
+  const { ISSUER_PUB, memoryPair, testDevice } = await import("../src/testing.js");
+  const a = testDevice("a"), b = testDevice("b");
+  const A = new PeerNode({ self: () => a, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  const B = new PeerNode({ self: () => b, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  t.after(async () => { await A.stop(); await B.stop(); });
+  const [a1, m1] = memoryPair(), [m2, b1] = memoryPair();
+  // the proxy: the first frame each way is the clear hello; it is rewritten without hs2 and kdf2, the rest passes as it is
+  const relay = (from: typeof m1, to: typeof m2) => {
+    let first = true, buf = Buffer.alloc(0);
+    from.on("data", (d: Buffer) => {
+      if (!first) return void to.write(d);
+      buf = Buffer.concat([buf, d]); if (buf.length < 4 || buf.length < 4 + buf.readUInt32BE(0)) return;
+      const len = buf.readUInt32BE(0), h = JSON.parse(buf.subarray(4, 4 + len).toString()) as { x: string[] };
+      h.x = h.x.filter((x) => x !== "hs2" && x !== "kdf2");
+      const body = Buffer.from(JSON.stringify(h)), head = Buffer.alloc(4); head.writeUInt32BE(body.length);
+      first = false; to.write(Buffer.concat([head, body, buf.subarray(4 + len)]));
+    });
+    from.on("close", () => to.destroy());
+  };
+  relay(m1, m2); relay(m2, m1);
+  A.adopt(a1); B.adopt(b1);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.deepEqual([A.peers().length, B.peers().length], [0, 0]);
+  assert.ok(A.refused.includes("bad_hello") || B.refused.includes("bad_hello"), `refused: ${A.refused} / ${B.refused}`);
+});

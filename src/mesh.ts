@@ -421,7 +421,10 @@ export class Mesh {
   private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
     const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
     if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
-    if (!isKey(b.dev) || this.st.revoked.includes(b.dev)) throw new HromadaError("refused");
+    // 5.0: a key the mesh knows already (a member, one of its identities, the founder's) is not enrolled again: a leaked invite
+    // could otherwise rename that member and tie the holder's keys to it
+    const inGroup = Object.entries(this.st.groups ?? {}).some(([m, l]) => m === b.dev || l.includes(b.dev));
+    if (!isKey(b.dev) || this.st.revoked.includes(b.dev) || this.st.known[b.dev] !== undefined || inGroup || this.ownDevs().includes(b.dev)) throw new HromadaError("refused");
     // 5.0: the other identities must be keys, not already known, and not the main one
     const more = Array.isArray(b.more) ? [...new Set(b.more.filter(isKey))].filter((d) => d !== b.dev && this.st.known[d] === undefined && !this.st.revoked.includes(d)).slice(0, MESH_SLOTS - 1) : [];
     this.used.add(inv.dev); // used: the guest identity is refused from now on

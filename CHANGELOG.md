@@ -15,8 +15,33 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   onPagesAck) went with it. A layer of one's own is a subclass of PeerNode that registers its message types; `Conn`,
   `Msg`, `AppMsg`, `CORE_CHECKS`, `verdictOf`, `isObj`, `safely`, `devOf` are exported for it. The binary block frame
   (bin1) names its two numbers `tag` and `seq`.
-- `bench/wire.ts` measures a stream (st1): 502 MB/s with AES-256-GCM, 139 MB/s with the JS XChaCha, two processes on one
-  machine, 1 MB writes.
+- `bench/wire.ts` measures a stream (st1): about 500 MB/s with AES-256-GCM (504 and 543 MB/s, one run at 196), 134 MB/s
+  with the JS XChaCha, two processes on one machine, 1 MB writes.
+- **Security review** (docs/AUDIT-5.0.md, one test each in `test/audit5.test.ts`):
+  - an invite's guest identity may only enrol: a new core option `restrict(peer)` limits a peer to a list of rpc methods
+    (its streams, shared-file requests, file offers and messages are refused). Before, a pending or leaked invite could
+    start an exposed MCP server;
+  - `exposeMcp` serves members only; `allow` matches a device id or the credential's name, not the advertised one;
+    a session's server ends with its whole process tree (on Windows `kill()` ended only the shell); `hromada mcp expose`
+    ends its sessions on Ctrl+C; 10 s for a stream's header;
+  - `revoke` takes every identity a member was enrolled with (it took one of eight), accepts a name, and works from a
+    second process of the founder's computer; it returns a promise;
+  - the founder makes member names unique (`laptop-2`); names never start with `~`; a known key is not enrolled again;
+  - used invites stay used across processes and restarts (`spent` in the state, writes under `mesh.json.lock`);
+    the state folder is 0700 and the file 0600 every time; an identity's lock still empty is held, not taken over;
+  - a node that has stopped adopts and dials nothing (a dial that finished after `stop()` left a live connection);
+  - the private beacon is keyed by the mesh's secret (new core option `beaconKey`), not by the issuer's public key that
+    every invite carries;
+  - an rpc handler's `HromadaError` code goes back to the caller (`refused`), anything else is still `failed`.
+- **Relay -> direct**: connections carry their link type (`direct`, `dht`, `relay`, `other`); with the new addition `lk1`
+  a direct connection takes a relayed one's place on both sides. A peer connected directly is no longer dialled again at
+  every LAN announcement (it was, every 3 s, with a private beacon). `near` is true only for private addresses.
+- `hromada top`: members, link, round trip, MB/s each way, open streams; the founder revokes with `r`. `hromada revoke
+  <name|device>`. `members`, `top`, `revoke` and `bridge` take a free identity (they run beside `expose`).
+- `PeerNode.links()`, `Mesh.rtt(dev)`; `HromadaError.hint` and `ERROR_HINTS` (what to do, for every code); the command
+  prints the hint.
+- `test/compat.test.ts`: the core against 3.6.1, 3.9.0, 4.0.0 and 4.3.0 taken from git (handshake, app messages, rpc,
+  streams).
 
 ## 4.3.0 - 2026-11-28
 

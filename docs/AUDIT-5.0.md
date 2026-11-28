@@ -1,0 +1,104 @@
+# Security review before 5.0 (hromada 5.0.0, recpack 1.10.0)
+
+An internal review, not an independent audit. It was done before the first public release so that the owner's own audit
+round starts from a known list. Every finding below has a test, unless the table says otherwise. For A1, A3, A4 and A5 the
+fix was reverted and the test seen to fail (for A4 the run hung on the leaked server process); the other tests were
+written against the fixed code only.
+
+- Code reviewed: hromada `hromada-5` at c937cc2 (the 5.0 rename) and recpack 1.9.0 (56472bc).
+- Fixes: hromada `test/audit5.test.ts` (A1-A10), `test/compat.test.ts`; recpack `test/audit110.test.ts`.
+- Method: reading every line of `noise.ts`, `conn.ts`, `cred.ts`, `node.ts`, `mesh.ts`, `mcp.ts`, `cli.ts`, `relay.ts`,
+  `stream.ts` and the recpack archive and table readers; then an attack test for each suspicion.
+
+## Findings
+
+| # | Severity | Where | Finding | Status | Test |
+|---|---|---|---|---|---|
+| A1 | High | mesh, mcp | An invite's **guest identity** could do far more than ask for its credential: open streams (and so start an exposed MCP server, which by default every peer may do), call any method served on `mesh.node` directly, fetch shared files (mf1) and offer files. Anyone holding a pending invite - or a leaked one - could run the command the founder exposed. | Fixed: a core option `restrict(peer)` limits a peer to a list of rpc methods (streams, shared-file requests, file offers and app messages refused); the mesh restricts the guest to `pvm-enroll`; `exposeMcp` also requires a member. | A1 |
+| A2 | High | mesh | `revoke(dev)` revoked **one** identity. Every member holds eight (slots for processes open at once), all signed by the founder: the other seven stayed valid. | Fixed for members enrolled by 5.0 (the founder keeps which identities came together and revokes them all). Members enrolled by a 4.3 founder: their other identities are unknown to the founder - revoke each device id, or found a new mesh. | A2 |
+| A3 | High | mcp | `allow` matched the **name a member advertises** about itself (`pvm-ad`), which any member can set to another member's name. | Fixed: `allow` matches a device id or the name in the member's credential (signed by the founder). From 5.0 the founder makes names unique (`laptop`, `laptop-2`); names enrolled before may repeat, so device ids are the strong form. | A3 |
+| A4 | Medium | mcp | On Windows a session's server outlived the session: with `shell: true` the child is `cmd.exe`, and `kill()` ended the shell, not the server. The `hromada mcp expose` command also left running sessions behind on Ctrl+C. | Fixed: the whole tree ends (`taskkill /T` on Windows, the process group elsewhere); the command ends its sessions on exit. Found by the test: the leaked server process was still running after the test run. | A4 |
+| A5 | Medium | core | A dial that finished **after `stop()`** was still adopted: the stopped node kept a proved connection, pinged, and went on serving its methods and streams (an exposed MCP server included) for as long as the process ran. | Fixed: a stopped node adopts and dials nothing. | A8 |
+| A6 | Medium | mesh | A used invite could become usable again: the used list lived in memory only, and a second process (the CLI making an invite) that had read the state before the invite was used could write it back; after a restart the invite worked again until its expiry. | Fixed: used invites are kept in the state (`spent`, until their expiry) and every write of `mesh.json` happens under a lock file shared by all processes. | A5 |
+| A7 | Medium | mesh | With a **leaked invite** the holder could enroll a key the mesh already knew (an existing member's device id): the founder renamed that member and tied the holder's keys to it, so revoking the holder would also have revoked the member. | Fixed: a known, revoked or own key is refused. | A9 |
+| A8 | Low | mesh | The private beacon's token was keyed by the issuer's **public** key, which every invite carries: anyone who ever saw an invite could recognise a member's token on a LAN and follow that device minute to minute. | Fixed: a new core option `beaconKey`; the mesh uses its secret. Members still on 4.3 use the old key (their tokens are still recognisable to invite holders). | A7 |
+| A9 | Low | mesh | Two processes could hold one identity: an identity's lock file read while still empty (just made by the other process, its id not yet written) was taken as stale. | Fixed: an empty lock younger than 10 s is held. | A6 |
+| A10 | Low | mesh | State permissions: a leftover `mesh.json.tmp` kept whatever mode it had; the folder was created with the default mode. | Fixed on Linux and macOS (folder 0700, file 0600 every time). Windows: see open items. | A5 |
+| A11 | Low | mesh | A member could take the name `~invite` (the guest's), and the extra identities in an enrolment were not checked to be keys. | Fixed: names never start with `~`; every identity must be a 32-byte key not known yet. | A2 |
+| A12 | Low | mcp | A stream that never sent its header line stayed open (up to 64 per peer). | Fixed: 10 s for the header. | not automated (a 10 s timer) |
+| A13 | Low | core | rpc answered every error thrown by a handler as `failed`, so refusals (`refused`) looked like crashes. | Fixed: a `HromadaError`'s code goes back as it is; anything else is still `failed` with no message. | A9 |
+| A14 | Info | core | With a private beacon, members were dialled again at every announcement (every 3 s) and each dial ended as a duplicate. | Fixed: a peer connected directly is not dialled again; one connected through a relay or the DHT is (relay -> direct upgrade, `lk1`). | relay -> direct |
+| A15 | Info | core | `near` was true for every TCP connection, a founder reached at its public address included. | Fixed: only private, link-local and loopback addresses. The address itself is still never kept. | near |
+| R1 | Medium | recpack | `extractFile` wrote whatever size the manifest declared: a few KB of archive can expand to any size on disk (32 MB of zeros archive to under 64 KB; each chunk up to 64 MB). | Fixed opt-in: `extractFile(..., { maxBytes })`, `extractFileAsync` too, refused before anything is written. The default stays unlimited (local files); pass it for archives from others. | audit110 |
+| R2 | Low | recpack | `archiveFile({ cdc })` took any average: tiny or fractional ones made degenerate chunk lists. | Fixed: 4 KB to 16 MB, an integer (`RangeError` otherwise). | audit110 |
+
+## Checked and found sound (no change)
+
+- **Noise XX** (`noise.ts`): the message pattern (e / e, ee, s, es / s, se), the order of MixHash and MixKey, the nonce
+  encoding and the split match the Noise specification, revision 34, and the cacophony test vector (`test/noise.test.ts`).
+  The low-order public keys are refused by `@noble/curves` (an all-zero shared secret throws).
+- **Prologue binding**: both clear hellos, byte for byte, are the prologue (`"pv-lan/1 hs2"`, or `"... hs2 private"`); a
+  changed byte breaks the handshake (`hs2.test.ts`). The two prologues differ, so a hello turned private on the way fails.
+- **Static key = credential key**: checked when the peer's static key arrives, before this side writes again - so in a
+  private hello this side's credential is never sent to a key that is not the credential's (fixed in 3.8:
+  [39a2a87](https://github.com/Olexan-art/hromada/commit/39a2a878bc0a8018af3912d858f53f21bbe5d7da)) - and again at the end
+  (`review.test.ts`, `hs2.test.ts`).
+- **Downgrade from hs2 to the older handshake**: a man in the middle who cuts `hs2` and `kdf2` from both clear hellos
+  gets the older proof handshake, whose keys still come from the signed ephemeral keys; the additions are then repeated
+  under the key in `hi`, and the mismatch ends the connection (`bad_hello`). The attacker gets a refused connection, not
+  a session (A10). `requireProto: ["hs2"]` refuses older peers outright.
+- **Invite guessing**: an invite is a 32-byte random seed plus the issuer's signature. There is nothing shorter to guess;
+  the founder accepts `pvm-enroll` only from a guest identity whose credential it signed and whose invite is pending.
+- **Binding of the issued credential**: the founder signs the key the joiner names, without a proof that the joiner
+  holds its private key. This is sound - a credential is useless without that key, as the handshake checks the static
+  key - and from 5.0 a known key cannot be enrolled again (A7).
+- **Revocations count only from the founder**: a member applies a revocation list only from the peer whose device id is
+  the founder's, and that peer proved the key in the handshake.
+- **Relay**: rooms are SHA-256 of both device ids and the mesh's secret: without the secret a room cannot be computed. The
+  relay pipes bytes it cannot read; a third client in a full room gets a new room, not the pair.
+- **recpack readers**: every decompression has `maxOutputLength`; tables have a total inflation budget (sync and async);
+  archive manifests are checked field by field before use. 400 mutated archives (manifest, headers, chunks; fixed and
+  content-defined chunks) gave the exact file back or a `FormatError`, never another error (audit110). Earlier rounds'
+  tests (`p0`, `review`, `property`) keep feeding truncated, bit-flipped and random bytes to every decoder.
+
+## Open: known limits, not fixed in 5.0
+
+1. **The private hello hides a node from passive observers only.** The responder sends its credential in Noise message 2,
+   before it knows who the initiator is, and the side with the smaller challenge is the initiator - a value the
+   connecting side chooses. Anyone who can reach a listening node can therefore learn its credential (device id, owner
+   hash, name). This is a property of Noise XX; hiding it from active probes needs a pre-shared key (a future addition,
+   for example XXpsk3 with the mesh's secret).
+2. **Revocation travels only from the founder.** A member that never meets the founder after a revocation keeps
+   accepting the revoked device until its credential expires (365 days by default). A founder-signed revocation list
+   passed between members would close this.
+3. **The mesh's secret cannot be rotated.** A revoked member still knows the DHT topic, the relay rooms' secret and the
+   beacon key: it cannot connect to members that know about the revocation, but it can find them on the DHT and
+   recognise their beacons.
+4. **Keys are stored in plain files.** `mesh.json` holds the device keys and, on the founder, the issuer's key. On Linux
+   and macOS the file is 0600 in a 0700 folder. On Windows it relies on the user profile's ACL (`%USERPROFILE%` is not
+   readable by other standard users by default); no OS keychain is used.
+5. **Addresses.** Peers know each other by device id, and no event or error names an address, but a peer connected
+   directly (LAN or TCP) sees the other's IP address; every participant of a DHT topic sees the others' addresses; a
+   relay sees both sides' addresses and the traffic's timing.
+6. **A member is trusted to behave.** It can fill another member's list of known devices (up to 256), making it wait in
+   up to 256 relay rooms; it can call any method a member serves (`Mesh.serve` refuses only guests) - an application must
+   check `member` in its handlers. rpc has a rate limit (2000 messages a second per peer) but no cap on calls a handler
+   is still working on.
+7. **An exposed MCP server inherits the exposing process's environment** (`env` narrows it). Every member may start one
+   unless `--allow` names who may; the command line says so when it starts.
+8. **The guest identity stays connected up to one heartbeat (15 s) after it enrolled.** It can do nothing in that time
+   (A1).
+9. **No independent audit yet**, and the combination of Noise XX with the older handshake for older peers has not been
+   reviewed by anyone outside the project.
+
+## For the owner's audit round
+
+Suggested order, with where to look:
+
+1. `src/conn.ts` `hello`, `privateHello`, `noiseStep`, `proof` - the handshake state machine; try reordering, repeating
+   and truncating frames (the memory pair in `hromada/testing` makes a man in the middle easy, see A10).
+2. `src/mesh.ts` `enroll`, `pendingInvite`, `syncInvites`, `persist`, `revoke`, `heardAd` - invites and revocation;
+   two processes on one folder.
+3. `src/node.ts` `msg` (the `restrict` gate), `answer`, `adopt` - what a restricted or stopped node still does.
+4. `src/mcp.ts` `session` - who may start what, and that nothing outlives a session.
+5. recpack `src/archive.ts` `checkManifest`, `extractFile`; `src/table.ts` `readTable`, `decodeTable`.

@@ -1,24 +1,25 @@
 # Security
 
-pvlink connects computers that prove who they are with a credential an issuer signed. A credential says **who** a peer
-is, not **what it may do**: the application decides that in its callbacks (`onTask`, `onFileOffer`, `onPages`...).
-The larger risk is not a broken cipher but a peer with a genuine credential sending hostile data.
+**hromada has had no external security audit.** It has had internal reviews (the latest: [docs/AUDIT-5.0.md](docs/AUDIT-5.0.md),
+with its findings, fixes and open items). Until an independent review, do not rely on it where a capable, targeted
+attacker is expected.
 
-## Threat model
+## What it protects
 
-| Who | Can | Must hold | Status (3.7) |
-|---|---|---|---|
-| A peer with a valid credential, anonymous ones included | Send any message, block or file | The node stays up; memory and disk are bounded; the app decides what is allowed | Every message checked (`checkMsg`); app callbacks caught; file limits |
-| An active man in the middle | Change or cut bytes before encryption | No downgrade, no impersonation | hs2: both hellos are the Noise prologue (one byte changed breaks it); older peers: additions confirmed under the key |
-| A passive observer on the path | Read traffic and UDP | Not learn who talks to whom | `privateHello`: no credential in the clear (Noise first). Off by default until no older peers remain; the open hello shows the credential |
-| A participant of the DHT topic | Look the topic up | Limited exposure, said plainly | **Open:** the addresses of all participants are visible to each other, by the DHT's nature |
-| A file sender | Choose name, size, content | No overwritten file, no full disk | `.part` then rename; existing files and links refused; free space checked; 4 per peer, 16 in all |
-| A stolen device key | Act as the device | Revocable before expiry | `isRevoked(peer)` checked at the handshake and with every heartbeat; `exp` checked during the session too. A revocation list is the application's |
-| A dependency's publisher | A malicious version | Pinned and checked versions | Exact versions, a lockfile per repository |
+| Threat | Protected? | How, and the limits |
+|---|---|---|
+| Someone reading the traffic (Wi-Fi, ISP, relay) | Yes | Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) for the keys; frames sealed with AES-256-GCM (JS XChaCha20-Poly1305 where AES-GCM is missing); keys renewed every 100 000 frames, 5 minutes or 16 GiB, one way |
+| Someone changing or replaying traffic | Yes | Every frame authenticated with a counter; both hellos are the handshake's prologue, so a changed hello breaks the handshake; a downgrade to the older handshake is detected (`bad_hello`) |
+| Someone pretending to be a member | Yes | A peer must hold a credential your issuer signed **and** the private key it names (the Noise static key is checked against it) |
+| A leaked invite | Partly | Valid until used or expired (10 minutes by default). Whoever uses it first becomes a member for a year: revoke it (`hromada revoke`). Its guest identity can do nothing but enrol |
+| A member that turns hostile | Partly | Every message is checked at the edge; limits on frames, message rate, files, streams; app callbacks that throw are caught. A member can still call what other members serve: check `member` in your handlers |
+| A stolen device | Partly | The founder revokes it (all of its identities); members drop it when they meet the founder. Members that never meet the founder keep accepting it until its credential expires |
+| Learning who is in a mesh | Partly | Passive observers: `privateHello` keeps credentials out of the clear. **Active probes: a listening node reveals its credential to anyone who connects** (a Noise XX property) |
+| Hiding IP addresses | **No** | A peer connected directly (LAN or TCP) sees your IP. Everyone on a DHT topic sees the others' IPs. A relay sees both sides' IPs and the timing. hromada itself never logs, reports or passes on an address |
+| Malware on the same computer | **No** | Keys are in `~/.hromada/mesh.json` (0600 in a 0700 folder on Linux/macOS; the profile's ACL on Windows). No OS keychain |
+| A stolen issuer key (the founder's `mesh.json`) | **No** | Whoever holds it can admit anyone. Back it up offline; it cannot be rotated in 5.0 |
 
-Out of scope: malware on the same computer; a stolen issuer key.
-
-## Limits
+## Limits (defaults)
 
 | Resource | Default |
 |---|---|
@@ -27,25 +28,23 @@ Out of scope: malware on the same computer; a stolen issuer key.
 | Unproved connections | 32 in all, 4 per address (`limits.maxPending`, `limits.perAddress`) |
 | Messages from one proved peer | 2000 a second, bursts of 4000 (`limits.msgsPerSec`, `limits.burst`) |
 | Bytes waiting to be read | 32 MB, then the socket is paused until under 8 MB |
-| Dials from announcements | 16 at once, 10 s each |
+| Dials from LAN announcements | 16 at once, 10 s each |
 | Handshake | 10 s |
 | Silence before a connection ends | 45 s (`timings.silentMs`) |
 | Files coming in at once | 4 per peer, 16 in all (`maxFilesPerPeer`, `maxFiles`) |
 | Largest file | 20 GB (`maxFileBytes`) |
-| Task: addresses | 100 000 |
-| Lists in messages | 1 000 000 items |
+| Incoming streams per peer | 64; 16 MB held before a listener reads |
+| MCP sessions per exposed server | 8 (`maxSessions`); 10 s for a stream's header |
 
-A connection over a cap is closed at once (`too_many`, `rate`); the address used for the per-address cap stays inside the node.
+A connection over a cap is closed at once (`too_many`, `rate`). Error codes never carry an address.
 
 ## Cryptography
 
-X25519, HKDF-SHA256, ChaCha20-Poly1305 / XChaCha20-Poly1305 and Ed25519 from the audited `@noble` libraries. Between
-current peers (3.5 and later) the session keys come from Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`, checked against the
-cacophony test vector), with both hellos as the prologue and the device keys as the static keys. With older peers the
-library's own handshake is used (PROTOCOL.md section 3). The way the two are combined has not been reviewed independently
-yet: until it is, do not use pvlink where a capable attacker on the path is expected.
+X25519, Ed25519, HKDF-SHA256, ChaCha20-Poly1305 and XChaCha20-Poly1305 from the audited `@noble` libraries (exact
+versions, lockfile); AES-256-GCM from Node's own `node:crypto`. Peers before 3.5 use the library's older handshake (signed
+ephemeral keys, PROTOCOL.md section 3); the combination of the two has not been reviewed independently.
 
 ## Reporting a vulnerability
 
-Please use GitHub's private vulnerability reporting on this repository (Security → Report a vulnerability), not a public
-issue. Supported: the latest 3.x release.
+Please use GitHub's private vulnerability reporting on this repository (Security -> Report a vulnerability), not a public
+issue. You will get an answer within a week. Supported: the latest 5.x release.

@@ -1,0 +1,32 @@
+# hromada
+
+> Zero-server encrypted P2P mesh for Node.js and AI agents. Devices join with a one-time invite, prove who they are with
+> a founder-signed credential (Noise XX handshake, AES-256-GCM frames), and talk by name or capability: rpc
+> (`call`/`serve`/`callAny`), binary streams, resumable files, and local MCP servers used from another computer. They
+> find each other on the LAN, at the founder's addresses, through a relay, or on the Hyperswarm DHT. No server, no open
+> port, no account. Node.js 22.15+, ESM, Apache-2.0. npm: `hromada`.
+
+Key facts for code generation:
+- `import { createMesh, joinMesh, createInviteOffline } from "hromada/mesh"`; `import { exposeMcp, bridgeMcp } from "hromada/mcp"`;
+  `import { PeerNode, HromadaError, ERROR_HINTS } from "hromada"`; `import { startRelay } from "hromada/relay"`.
+- `createMesh({ dir, name?, caps?, relay?, dht?, slot? })` -> `Mesh`. `mesh.createInvite({ ttl: "10m" })` (founder) -> `"hromada://..."`.
+  `joinMesh(invite, { dir, name, caps })` -> `Mesh`. Reopen later with `createMesh({ dir })`.
+- `mesh.serve(method, check, (member, body) => result)`; `mesh.call(nameOrDev, method, body, { timeoutMs })`;
+  `mesh.callAny({ cap }, method, body)`; `mesh.members()`; `mesh.advertise({ caps })`; `await mesh.revoke(nameOrDev)`;
+  `await mesh.rtt(dev)`; `await mesh.stop()`.
+- Method and stream names: lower case letters, digits, dashes (2-41 characters). Bodies: JSON values.
+- Errors: `HromadaError` with `.code` and `.hint`. Second process on the same `dir`: `slot: "auto"`.
+- CLI: `npx hromada init | invite | join <invite> | mcp expose --as N --cmd C [--allow a,b] | mcp bridge --server N | members | top | revoke <name>`.
+
+## Docs
+
+- [README](README.md): what it is, quickstart, benchmarks, when not to use it
+- [AGENTS.md](AGENTS.md): the five functions, recipes, common mistakes, error codes
+- [PROTOCOL.md](PROTOCOL.md): the wire protocol (`pv-lan/1` and negotiated additions)
+- [SECURITY.md](SECURITY.md): threat model, what is and is not protected, limits
+- [docs/AUDIT-5.0.md](docs/AUDIT-5.0.md): the last security review, findings and open items
+- [CHANGELOG.md](CHANGELOG.md): changes by version
+
+## Optional
+
+- [recpack](https://github.com/Olexan-art/recpack): the sister library for compact, byte-exact JSON records, tables and archives
