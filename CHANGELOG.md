@@ -7,6 +7,10 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 
 - Every entry of `exports` has a `default` condition beside `import`, so CommonJS consumers resolve the package (tsx in
   CommonJS mode, `require` on Node 22.12 and later, which loads ES modules). `hromada/drop` included.
+- `--repin` replaces the pin in `mcp-pins.json` (it held for the one session, and the next start wanted the old device).
+- An answer hromada writes to a client stream that has just closed is dropped (it threw inside the stream's data
+  handler).
+- Shared files (mf1): at most 256 chunk requests wait for a read; more are answered "none" at once.
 
 ## 5.3.0 - 2026-11-28
 

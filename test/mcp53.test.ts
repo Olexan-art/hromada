@@ -142,3 +142,18 @@ test("--tools: empty lines are nothing (the session goes on); answers to lists t
   assert.ok(await until(() => !!c.byId(1)));
   assert.ok(c.byId(1)!.result);
 });
+
+test("--repin replaces the pin for good: the next bridge without flags goes to the new device", async (t) => {
+  const { d, S, L } = await setup(t);
+  const c1 = client(L); c1.send(call(1, "read_file")); assert.ok(await until(() => !!c1.byId(1))); c1.stdin.end(); await c1.run;
+  const S2 = await joinMesh(S.createInvite({ addrs: [`127.0.0.1:${S.port}`] }), { dir: join(d, "s2"), name: "new-box", ...fast }); t.after(() => S2.stop());
+  exposeMcp(S2, { as: "files", cmd: process.execPath, args: ["-e", SERVER.replace('"ran "', '"new-box ran "'), join(d, "desc2.txt")] });
+  await L.node.connect("127.0.0.1", S2.port);
+  assert.ok(await until(() => L.members().filter((m) => m.caps.includes("mcp:files")).length === 2, 8000));
+  const c2 = client(L, { peer: "new-box", repin: true, pinTools: false }); c2.send(call(2, "read_file"));
+  assert.ok(await until(() => !!c2.byId(2))); c2.stdin.end(); await c2.run;
+  const c3 = client(L, { pinTools: false }); c3.send(call(3, "read_file"));
+  assert.ok(await until(() => !!c3.byId(3)));
+  assert.match(JSON.stringify(c3.byId(3)), /new-box ran/, "the pin moved to new-box");
+  c3.stdin.end(); await c3.run;
+});

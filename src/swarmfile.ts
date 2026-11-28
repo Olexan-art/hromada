@@ -88,6 +88,8 @@ export class SwarmFiles {
     const id = Number(x.id), s = typeof x.f === "string" ? this.shared.get(x.f) : undefined, i = Number(x.i);
     const none = () => c.send({ t: "cnone", id } as unknown as Msg);
     if (!isU32(x.id) || !s || !Number.isSafeInteger(i) || i < 0 || i >= s.m.chunks.length || (s.have && !s.have.has(i))) return none();
+    // 5.3.1: at most 256 requests wait for a read; more are answered "none" at once (the queue had no cap)
+    if (this.queue.length >= 256) return none();
     await this.slot();
     try {
       // one handle per shared file, opened on the first request and kept while it is shared

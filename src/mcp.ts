@@ -145,7 +145,7 @@ function updateLocked(file: string, change: (all: Record<string, unknown>) => Re
 }
 
 /** 5.2: adds a pin under a lock file, written whole (.tmp, then rename): bridges started at once never lose each other's. */
-function writePin(file: string, server: string, dev: string): boolean {
+function writePin(file: string, server: string, dev: string, force = false): boolean {
   const lock = file + ".lock", t0 = Date.now();
   for (;;) {
     try { closeSync(openSync(lock, "wx", 0o600)); break; } catch {
@@ -157,7 +157,7 @@ function writePin(file: string, server: string, dev: string): boolean {
   try {
     const pins = readPins(file);
     if (pins === null) return false;
-    if (Object.hasOwn(pins, server)) return pins[server] === dev; // another bridge pinned it first
+    if (!force && Object.hasOwn(pins, server)) return pins[server] === dev; // another bridge pinned it first; --repin replaces it
     const out = Object.assign(Object.create(null) as Record<string, string>, pins, { [server]: dev });
     const tmp = file + ".tmp";
     writeFileSync(tmp, JSON.stringify(out, null, 1), { mode: 0o600 });
@@ -263,22 +263,23 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
   };
   // 5.3: each message is read: calls are logged, and with `tools` only the listed ones reach the server
   const allowed = o.tools ? new Set(o.tools) : null, lists = new Set<string>();
+  const reply = (b: Buffer) => { if (!s.ended) s.write(b); };
   const fromClient = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
     if (!line.length) return; // an empty line carries nothing
     const m = parse(line);
     if (m === undefined) { if (allowed) return stop(); return feed(Buffer.concat([line, NL])); } // fail closed with a list
     if (Array.isArray(m)) {
-      if (allowed) { s.write(rpcError(null, -32600, "hromada: batches are not taken when the exposed tools are limited")); return; }
+      if (allowed) { reply(rpcError(null, -32600, "hromada: batches are not taken when the exposed tools are limited")); return; }
       for (const x of m) if (isRec(x) && x.method === "tools/call") o.onCall?.({ member: who, dev, tool: String(isRec(x.params) ? x.params.name : ""), allowed: true, ...(o.auditArgs && isRec(x.params) ? { args: x.params.arguments } : {}) });
       return feed(Buffer.concat([line, NL]));
     }
     if (isRec(m) && m.method === "tools/call") {
       const tool = isRec(m.params) && typeof m.params.name === "string" ? m.params.name : "", ok = !allowed || allowed.has(tool);
       o.onCall?.({ member: who, dev, tool, allowed: ok, ...(o.auditArgs && isRec(m.params) ? { args: m.params.arguments } : {}) });
-      if (!ok) { if (m.id !== undefined) s.write(rpcError(m.id, -32602, `hromada: the tool "${tool}" is not exposed`)); return; }
+      if (!ok) { if (m.id !== undefined) reply(rpcError(m.id, -32602, `hromada: the tool "${tool}" is not exposed`)); return; }
     }
     if (allowed && isRec(m) && m.method === "tools/list" && m.id !== undefined) {
-      if (lists.size >= MAX_LISTS) { s.write(rpcError(m.id, -32000, "hromada: too many tool lists asked at once")); return; }
+      if (lists.size >= MAX_LISTS) { reply(rpcError(m.id, -32000, "hromada: too many tool lists asked at once")); return; }
       lists.add(JSON.stringify(m.id));
     }
     feed(Buffer.concat([line, NL]));
@@ -376,7 +377,7 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   }
   if (found.length > 1) throw new HromadaError("ambiguous", `${found.length} devices expose ${o.server}: pass --peer with a device id or name`);
   const dev = found[0]!;
-  const kept = pinned ? "kept" : writePin(pinFile, o.server, dev) ? "new" : "none";
+  const kept = pinned ? "kept" : writePin(pinFile, o.server, dev, !!o.repin) ? "new" : "none";
   o.onPeer?.({ dev, name: credName(dev), pinned: kept });
   const s = mesh.node.openStream(dev, MCP_KIND);
   s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
