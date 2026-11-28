@@ -29,4 +29,4 @@ Key facts for code generation:
 
 ## Optional
 
-- [recpack](https://github.com/Olexan-art/recpack): the sister library for compact, byte-exact JSON records, tables and archives
+- [@hromada/recpack](https://github.com/Olexan-art/recpack): the sister library for compact, byte-exact JSON records, tables and archives (`npm i @hromada/recpack`)
