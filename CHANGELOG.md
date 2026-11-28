@@ -3,6 +3,12 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.3.1 - 2026-11-28
+
+- **CommonJS consumers resolve the package**: every export has a `default` condition beside `import` (tsx in CommonJS
+  mode and `require` on Node 22.12+ failed with `ERR_PACKAGE_PATH_NOT_EXPORTED`). 5.3.0 went out without it. Nothing
+  else changes.
+
 ## 5.3.0 - 2026-11-28
 
 Least privilege and tamper evidence for exposed MCP servers (`test/mcp53.test.ts`):
@@ -24,8 +30,6 @@ Least privilege and tamper evidence for exposed MCP servers (`test/mcp53.test.ts
   the right device); empty lines are nothing.
 - Both ends read MCP's newline-delimited JSON-RPC a message at a time; a line longer than 16 MB (`maxLine`) ends the
   session.
-- **CommonJS consumers resolve the package**: every export has a `default` condition beside `import` (tsx in CommonJS
-  mode and `require` on Node 22.12+ failed with `ERR_PACKAGE_PATH_NOT_EXPORTED`).
 
 ## 5.2.0 - 2026-11-28
 
