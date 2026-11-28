@@ -1,24 +1,68 @@
 {
   "name": "@gllmolfar/pvlink",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "description": "Peers find each other on the local network and on a public DHT, prove who they are with issuer-signed device credentials, and talk over an encrypted channel. No server of ours.",
-  "main": "src/index.ts",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
+  "author": "Olexan-art",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Olexan-art/pvlink.git"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./hyperswarm": {
+      "types": "./dist/swarm.d.ts",
+      "import": "./dist/swarm.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "PROTOCOL.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "sideEffects": false,
   "engines": {
     "node": ">=22.15"
   },
   "scripts": {
-    "test": "node --import tsx --test test/*.test.ts"
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0"
   },
+  "peerDependencies": {
+    "hyperswarm": "^4.17.2"
+  },
+  "peerDependenciesMeta": {
+    "hyperswarm": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@types/node": "24.19.2",
     "hyperswarm": "4.17.2",
-    "tsx": "4.20.6"
+    "tsx": "4.20.6",
+    "typescript": "7.0.2"
   }
 }

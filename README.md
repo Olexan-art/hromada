@@ -3,7 +3,32 @@
 Peers find each other without a server, prove who they are, and talk encrypted. Used by GLLmolfar's built-in network;
 nothing in it knows about crawling except the message types it carries.
 
-## What it does
+## Use
+
+Node 22.15 or later. Dependencies: the `@noble` ciphers, curves and hashes; `hyperswarm` only for `pvlink/hyperswarm`.
+
+```sh
+npm ci && npm run build && npm test
+```
+
+```ts
+import { LanNode } from "pvlink";
+import { ISSUER_PUB, testDevice } from "pvlink/testing"; // a throwaway issuer, for trying it out
+const me = testDevice("me");
+const node = new LanNode({ self: () => me, issuers: [ISSUER_PUB], onPages: async (peer, crawlId, recs) => true });
+await node.start(); // announces itself on the local network and connects to the nodes it hears
+```
+
+| Import | What |
+|---|---|
+| `pvlink` | `LanNode`, credentials, `checkMsg`, `swarmTopic`, `SwarmLink` |
+| `pvlink/hyperswarm` | `SwarmLink`, `swarmTopic` (needs `hyperswarm`) |
+| `pvlink/testing` | `ISSUER_PUB`, `issue`, `testDevice`, `memoryPair` |
+
+The wire protocol is in PROTOCOL.md, the threat model and limits in SECURITY.md, changes in CHANGELOG.md. Licence:
+Apache-2.0 (LICENSE, NOTICE).
+
+
 
 - **Finding each other.** On the local network by UDP broadcast (port 41817); on the internet through the public
   Hyperswarm DHT on one topic the app names (`SwarmLink`, `swarmTopic(name)`, holepunching). There is no server of ours.

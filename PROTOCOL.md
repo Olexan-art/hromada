@@ -1,0 +1,139 @@
+# pvlink wire protocol
+
+Version of this document: the protocol as pvlink 3.2 speaks it (unchanged on the wire since 3.1.1). The wire protocol is `pv-lan/1`; the additions of
+3.0 and 3.1 are negotiated on top of it (below). Package versions and protocol versions are different numbers.
+
+## 1. Transports and discovery
+
+A connection is any ordered, reliable byte stream (`Wire`): a TCP socket on the local network, or a Hyperswarm stream
+(Noise-encrypted by Hyperswarm itself; pvlink adds its own layer on top regardless).
+
+**Local network.** Each node binds UDP port 41817 and broadcasts, every 3 s, the JSON datagram
+`{"p":"pv-lan","v":1,"d":<device id>,"port":<tcp port>}`. A node that hears a device id greater than its own, not yet
+connected, dials it (so one connection results). The datagram is unauthenticated and unencrypted; it is a hint to dial,
+nothing in it is trusted.
+
+**Internet.** Nodes join one Hyperswarm topic: `swarmTopic(name)` = SHA-256 of the UTF-8 name the application chooses.
+
+## 2. Frames
+
+Every frame is `u32 BE length | payload`. Before the peer has proved itself (hello and proof) a frame may be at most
+16 KiB; after, at most 16 MiB. A larger length ends the connection (`too_large`).
+
+## 3. Handshake
+
+Each side sends, in the clear, a **hello** frame (JSON):
+
+```
+{ "p": "pv-lan", "v": 1, "cred": <b64url credential>, "csig": <b64url issuer signature>,
+  "eph": <b64url X25519 public key, fresh per connection>, "ch": <b64url 32 random bytes>,
+  "x": [<additions this side speaks>] }
+```
+
+The receiver checks the credential (section 4), refuses its own device (`self`), and answers with a **proof** frame:
+
+```
+{ "sig": b64url( Ed25519_sign(devKey, SHA-256("pv-lan/1 proof" || myEph || peerEph || peerCh)) ) }
+```
+
+On a valid proof each side derives the session keys:
+
+```
+shared = X25519(myEphSecret, peerEph)
+lo, hi = the two eph public keys in byte order
+salt   = kdf2 ? SHA-256(lo || hi || ch_lo || ch_hi || dev_lo || dev_hi)   (ch, dev: each side's, in eph order)
+              : SHA-256(lo || hi)
+keys   = HKDF-SHA256(shared, salt, info = kdf2 ? "pv-lan/1 keys/2" : "pv-lan/1 keys", 64 bytes)
+the side whose eph sorts first sends with keys[0..32) and receives with keys[32..64)
+```
+
+Then each side sends, encrypted, `{"t":"hi","caps":[<codecs it decodes>],"x":[<additions>]}`. The connection is open
+when both `hi` have arrived. **3.1.1:** the `x` in `hi` must equal the `x` the same peer sent in its clear hello (same
+items, same order); otherwise the connection ends (`bad_hello`). This stops a man in the middle from removing `kdf2`
+from both hellos to talk the sides down to the older key derivation.
+
+A handshake not finished in 10 s ends (`timeout`).
+
+## 4. Credentials
+
+A credential is UTF-8 JSON, at most 8 KiB, signed by one of the issuers the application trusts (Ed25519 over the exact
+bytes): `{ "v": 2, "owner": <32 hex>, "dev": <b64url Ed25519 device public key>, "exp": <seconds or ms>,
+"name"?: string, "anon"?: true }`. Refusals: `bad_cred` (shape), `bad_csig` (no trusted issuer signed it), `expired`.
+A peer is known by `dev`, never by its address. There is no revocation yet: a credential is valid until `exp`.
+
+## 5. Encrypted frames
+
+Each frame after the proof is `XChaCha20-Poly1305(key, nonce, plaintext)`, the nonce being 16 zero bytes followed by a
+u64 BE counter per direction, starting at 0. A frame that does not decrypt ends the connection (`bad_frame`).
+
+**rk1 (rekey).** After 100 000 frames or 5 minutes in one direction, the sender sends `{"t":"rk"}` under the old key and
+continues with `key' = HKDF-SHA256(key, no salt, "pv-lan/1 rekey", 32)`, counter reset to 0. One-way: the old key cannot be
+computed from the new one, so a key taken from memory later does not read the frames sent before it.
+
+Plaintext is either JSON (a message, section 6) or binary, starting with `0x01`:
+
+| Type | Layout | Requires |
+|---|---|---|
+| 1, block | `0x01 | 1 | crawlId u32 | batch u32 | codec u8 | payload` | bin1 |
+| 2, file chunk | `0x01 | 2 | transfer id u32 | chunk index u32 | data` | file1 |
+
+A binary frame before the connection is open ends it. A binary type this version does not know is ignored (3.1.1).
+
+## 6. Messages
+
+Every JSON message is an object with a string `t`. **3.1.1:** a known `t` whose fields do not fit its shape ends the
+connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
+
+| t | Fields | Meaning |
+|---|---|---|
+| hi | caps?: string[], x?: string[] | opens the connection |
+| ping | | heartbeat, every 15 s; 45 s without any frame ends the connection |
+| rk | | rekey (rk1) |
+| task | task: { id ≤200 chars, crawlId?, origin, urls ≤100 000 of { url, depth }, maxRps, profile?, robotsTxt? } | work for a helper |
+| page | id, rec | one result of a task |
+| end | id, n, code? | a task ended (`busy`, `failed`, `refused`, `duplicate`) |
+| cancel | id | stop a task |
+| pages | crawlId, batch, recs ≤1 000 000 | records for one of the receiver's crawls |
+| pagesZ | crawlId, batch, codec < 256, z (base64) | a packed block, for a peer without bin1 |
+| pagesAck | crawlId, batch, ok | the answer to pages, pagesZ or a block frame |
+| keep | copy: { crawlId, origin, queue, done, remaining, maxRps, at } | a crawl's standby copy |
+| unkeep | crawlId | the copy is not needed |
+| fileOffer | f: { id u32, name, mime, size, sha256, chunk ≤1 MiB } | file1 |
+| fileReply | id, ok, have?, code? | `refused`, `too_large`, `bad_offer`, `exists`, `bad_path`, `no_space`, `busy`, `duplicate`, `io` |
+| fileAck | id, i | chunk i written |
+| fileEnd | id | all chunks sent |
+| fileDone | id, ok | size and SHA-256 matched, the file is in place |
+
+A task is identified by the peer and its id together; a second task with an active id is answered `duplicate`.
+
+## 7. Additions (caps in `x`)
+
+| Name | Since | Meaning |
+|---|---|---|
+| kdf2 | 3.0 | session keys bound to both challenges and both devices |
+| bin1 | 3.0 | blocks as binary frames |
+| rk1 | 3.0 | rekey during a connection |
+| file1 | 3.1 | file transfer |
+
+An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
+(`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.
+
+## 8. Files (file1)
+
+The sender offers name, type, size, SHA-256 and chunk size. The receiver's application chooses the path or refuses.
+The file is written to `<path>.part`, with `<path>.part.json` naming which file the part belongs to; `have` in the reply
+is the length of a part of the same file, rounded down to whole chunks, and the sender starts there. Chunks go with a
+window (16 by default), each acknowledged. After `fileEnd` the receiver checks size and SHA-256, renames the part to the
+path, and answers `fileDone`. A part that does not match is removed.
+
+## 9. Refusal codes
+
+`bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
+`bad_frame`, `old_peer`. None of them, and no event the library emits, carries an address.
+
+## 10. Known limits (to be addressed)
+
+- The hello is in the clear: a passive observer on the path sees both devices' credentials (owner, device, name).
+  Planned: Noise XX as `hs2`, the credential sent under the handshake's keys.
+- The LAN announcement carries the device id in the clear. Planned: a rotating token.
+- No credential revocation; expiry is checked once, at connection time.

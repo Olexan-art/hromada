@@ -1,0 +1,52 @@
+// 3.2: timings per node, statistics without addresses, the in-memory wire pair of pvlink/testing.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { LanNode } from "../src/index.js";
+import { ISSUER_PUB, memoryPair, testDevice } from "../src/testing.js";
+
+const until = async (f: () => boolean, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 5)); return f(); };
+function joined(a: Partial<ConstructorParameters<typeof LanNode>[0]> = {}, b: Partial<ConstructorParameters<typeof LanNode>[0]> = {}) {
+  const da = testDevice("a"), db = testDevice("b");
+  const A = new LanNode({ self: () => da, issuers: [ISSUER_PUB], discoveryPort: 0, ...a });
+  const B = new LanNode({ self: () => db, issuers: [ISSUER_PUB], discoveryPort: 0, ...b });
+  const [wa, wb] = memoryPair();
+  A.adopt(wa); B.adopt(wb);
+  return { A, B };
+}
+
+test("two nodes over a memory wire: they connect, count what went through, and no statistic holds an address", async (t) => {
+  const { A, B } = joined({ timings: { rekeyFrames: 5 } }, { onPages: async () => true });
+  t.after(async () => { await A.stop(); await B.stop(); });
+  assert.ok(await until(() => A.peers().length === 1 && B.peers().length === 1));
+  const dev = A.peers()[0].dev;
+  for (let i = 0; i < 12; i++) A.sendPages(dev, 1, i, [{ i }]);
+  assert.ok(await until(() => B.stats().frames.in >= 14));
+  const s = A.stats();
+  assert.equal(s.peers, 1);
+  assert.equal(s.legacyPeers, 0);
+  assert.deepEqual(s.opened, { current: 1, legacy: 0 });
+  assert.ok(s.rekeys >= 2, `rekeys: ${s.rekeys} (every 5 frames on this node)`);
+  assert.ok(B.stats().rekeys >= 2, "the receiver counts the rekeys it followed");
+  assert.ok(s.bytes.out > 0 && B.stats().bytes.in > 0);
+  assert.ok(!JSON.stringify([s, B.stats()]).match(/\d+\.\d+\.\d+\.\d+|::/), "no address anywhere");
+});
+
+test("a 1.x peer is counted as legacy (the telemetry that decides when to refuse 1.x)", async (t) => {
+  const { A, B } = joined({ protocol: [] });
+  t.after(async () => { await A.stop(); await B.stop(); });
+  assert.ok(await until(() => B.peers().length === 1));
+  assert.equal(B.stats().legacyPeers, 1);
+  assert.deepEqual(B.stats().opened, { current: 0, legacy: 1 });
+});
+
+test("timings belong to the node: A's short heartbeat and silence limit are A's alone", async (t) => {
+  const { A, B } = joined({ timings: { pingMs: 20, silentMs: 150 } });
+  t.after(async () => { await A.stop(); await B.stop(); });
+  assert.ok(await until(() => A.peers().length === 1));
+  const outB = B.stats().frames.out;
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(A.stats().frames.out >= 4, "A pings every 20 ms");
+  assert.equal(B.stats().frames.out, outB, "B keeps its 15 s heartbeat: it sent nothing more");
+  // B says nothing for 150 ms: A ends the connection by its own limit; B was never told to shorten anything
+  assert.ok(await until(() => A.refused.includes("timeout")));
+});

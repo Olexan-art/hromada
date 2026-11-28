@@ -1,10 +1,9 @@
-// Stage 1 of docs/PLAN-P2P.md (owner, 2026-11-27): computers on one local network help each other directly, with no
-// hub and no server. A computer announces itself on the local network; another connects to it over TCP; both prove who
-// they are with the credential an issuer signed for them and the device key that credential names; everything after
-// that is encrypted. The creator of a crawl sends tasks; the helper streams each page back as soon as it has it.
+// Nodes find each other (a local broadcast, or any Wire a transport hands over), prove who they are with the credential
+// an issuer signed for them and the device key that credential names, and talk encrypted from then on. The wire
+// protocol is described in PROTOCOL.md.
 //
-// Addresses (the owner: "hide the IPs, make them hard to find"): a peer's address lives in its socket and nowhere else.
-// Peers are known by device id; no event, error, status or log line this module produces carries an address.
+// Addresses: a peer's address lives in its socket and nowhere else. Peers are known by device id; no event, error,
+// status, statistic or log line this module produces carries an address.
 import dgram from "node:dgram";
 import { lstat, open, rename, rm, statfs, writeFile, readFile, type FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -29,6 +28,7 @@ const MAX_FRAME = 16 * 1024 * 1024;
 const MAX_HELLO_FRAME = 16 * 1024;
 /** pvlink 3.0: a direction's key moves on (one-way) after this many frames or this long; an old key cannot read what follows. */
 export let REKEY_FRAMES = 100_000n, REKEY_MS = 5 * 60_000;
+/** @deprecated since 3.2: pass `timings` in LanOptions (this changes the default of every node in the process). */
 export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames) REKEY_FRAMES = BigInt(t.frames); if (t.ms) REKEY_MS = t.ms; }
 /**
  * What this version of the protocol adds, said in the hello and in "hi" (an older peer says nothing and gets none of it):
@@ -49,12 +49,28 @@ const HANDSHAKE_MS = 10_000;
 const TAG = "pv-lan/1";
 export let PING_MS = 15_000;
 export let PEER_SILENT_MS = 45_000;
-/** Tests shorten the heartbeat. */
+/** @deprecated since 3.2: pass `timings` in LanOptions (this changes the default of every node in the process). */
 export function lanTimings(t: { pingMs?: number; silentMs?: number }) { if (t.pingMs) PING_MS = t.pingMs; if (t.silentMs) PEER_SILENT_MS = t.silentMs; }
+
+/** 3.2: a node's own timings (tests shorten them; two nodes in one process no longer share them). */
+export interface LanTimings { pingMs?: number; silentMs?: number; rekeyFrames?: number; rekeyMs?: number }
+type Timings = { pingMs: number; silentMs: number; rekeyFrames: bigint; rekeyMs: number };
+const timingsOf = (t: LanTimings = {}): Timings => ({ pingMs: t.pingMs ?? PING_MS, silentMs: t.silentMs ?? PEER_SILENT_MS, rekeyFrames: t.rekeyFrames != null ? BigInt(t.rekeyFrames) : REKEY_FRAMES, rekeyMs: t.rekeyMs ?? REKEY_MS });
+/** 3.2: what a node has done, for a panel or telemetry: counts only, never an address. */
+export interface LanStats {
+  peers: number;
+  /** open connections to peers without kdf2 (the 1.x protocol), and every connection opened, by the same split */
+  legacyPeers: number;
+  opened: { current: number; legacy: number };
+  frames: { in: number; out: number };
+  bytes: { in: number; out: number };
+  rekeys: number;
+  refused: Partial<Record<LanCode, number>>;
+}
 
 /** This computer's credential exactly as issued, the issuer's signature, and the device's Ed25519 seed. */
 export interface LanSelf { cred: string; csig: string; devSeed: Uint8Array }
-/** A verified peer, as the rest of the add-on knows it: never by address. */
+/** A verified peer, as the application knows it: never by address. */
 export interface PeerInfo { dev: string; owner: string; name: string; /** on this local network (it shares the address): a flag, never the address */ near?: boolean; /** 0.4.18: an install not signed in (its credential says so): it takes part at a minimal share */ anon?: boolean }
 export interface LanTask { id: string; /** the crawl it is for (stage 3: a broken-off task joins that crawl's copy) */ crawlId?: number; origin: string; urls: { url: string; depth: number }[]; maxRps: number; profile?: unknown; robotsTxt?: string }
 export interface TaskEnd { n: number; code?: string }
@@ -101,6 +117,8 @@ export interface LanOptions {
    * without them is refused as `old_peer`. Default: none, so 1.x peers still connect.
    */
   requireProto?: readonly string[];
+  /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
+  timings?: LanTimings;
 }
 
 /** A file name from a sender, made safe to use as a name (never a path): letters, digits, dot, dash, underscore. */
@@ -248,7 +266,7 @@ class Conn {
   onMsg: (c: Conn, m: Msg) => void = () => {};
   onEnd: (c: Conn, code: LanCode) => void = () => {};
 
-  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = []) {
+  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = [], private tm: Timings = timingsOf()) {
     sock.setNoDelay?.(true);
     this.hsTimer = setTimeout(() => this.end("timeout"), HANDSHAKE_MS);
     sock.on("data", (d) => this.data(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
@@ -259,8 +277,11 @@ class Conn {
     this.frame(utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] })));
   }
 
+  /** 3.2: what went through this connection (the node adds them up in stats()). */
+  stat = { rxFrames: 0, rxBytes: 0, txFrames: 0, txBytes: 0, rekeys: 0 };
   private frame(payload: Uint8Array) {
     if (this.ended) return;
+    this.stat.txFrames++; this.stat.txBytes += 4 + payload.length;
     const head = new Uint8Array(4);
     new DataView(head.buffer).setUint32(0, payload.length);
     if (this.sock.write(concat(head, payload)) === false) this.blocked = true;
@@ -286,8 +307,9 @@ class Conn {
   /** rk1: after REKEY_FRAMES frames or REKEY_MS, "rk" goes under the old key and the next frames under a key derived from it. */
   private rekeyIfDue() {
     if (!this.ready || !this.proto.includes("rk1")) return;
-    if (this.sendN < REKEY_FRAMES && Date.now() - this.sendKeyAt < REKEY_MS) return;
+    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
+    this.stat.rekeys++;
     this.sendKey = hkdf(sha256, this.sendKey!, undefined, utf8(TAG + " rekey"), 32);
     this.sendN = 0n; this.sendKeyAt = Date.now();
   }
@@ -314,6 +336,7 @@ class Conn {
         if (this.have < 4 + len) return;
         if (performance.now() - t0 > BUDGET_MS) { if (!this.later) { this.later = true; setImmediate(() => { this.later = false; this.pump(); }); } return; }
         this.take(4);
+        this.stat.rxFrames++; this.stat.rxBytes += 4 + len;
         this.handle(this.take(len));
       }
     } catch { this.end("bad_frame"); } finally { this.pumping = false; }
@@ -359,6 +382,7 @@ class Conn {
     m = raw as Msg;
     if (m.t === "ping") return;
     if (m.t === "rk") {
+      this.stat.rekeys++;
       if (!this.ready || !this.proto.includes("rk1")) return this.end("bad_frame");
       this.recvKey = hkdf(sha256, this.recvKey!, undefined, utf8(TAG + " rekey"), 32); this.recvN = 0n;
       return;
@@ -377,7 +401,7 @@ class Conn {
       if (this.need.some((x) => !this.proto.includes(x))) { this.ready = false; return this.end("old_peer"); }
       this.sendKeyAt = Date.now();
       clearTimeout(this.hsTimer);
-      this.beat = setInterval(() => { if (Date.now() - this.lastRx > PEER_SILENT_MS) this.end("timeout"); else this.send({ t: "ping" }); }, PING_MS);
+      this.beat = setInterval(() => { if (Date.now() - this.lastRx > this.tm.silentMs) this.end("timeout"); else this.send({ t: "ping" }); }, this.tm.pingMs);
       this.peer = { ...this.peerHello!.peer, near: this.near };
       return this.onReady(this);
     }
@@ -455,6 +479,9 @@ export class LanNode {
   port = 0;
   /** The last refusals, by code, for the panel and the tests: never with an address. */
   refused: LanCode[] = [];
+  private totals = { rxFrames: 0, rxBytes: 0, txFrames: 0, txBytes: 0, rekeys: 0 };
+  private opened = { current: 0, legacy: 0 };
+  private refusedBy: Partial<Record<LanCode, number>> = {};
   private now: () => number;
 
   constructor(private o: LanOptions) { this.now = o.now ?? Date.now; }
@@ -504,13 +531,14 @@ export class LanNode {
   adopt(s: Wire, near = false): Conn | null {
     const me = this.o.self();
     if (!me) { s.destroy(); return null; }
-    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, this.o.protocol ?? PROTO_CAPS, this.o.requireProto ?? []);
+    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, this.o.protocol ?? PROTO_CAPS, this.o.requireProto ?? [], timingsOf(this.o.timings));
     c.near = near;
     this.conns.add(c);
     c.onReady = (x) => {
       const dev = x.peer!.dev;
       if (this.byDev.get(dev)?.open) return x.end("duplicate");
       this.byDev.set(dev, x);
+      if (x.proto.includes("kdf2")) this.opened.current++; else this.opened.legacy++;
       safely(() => this.o.onPeers?.(this.peers()), undefined);
     };
     c.onMsg = (x, m) => this.msg(x, m);
@@ -518,7 +546,8 @@ export class LanNode {
     c.onFileChunk = (x, id, i, data) => this.fileChunk(x, id, i, data);
     c.onEnd = (x, code) => {
       this.conns.delete(x);
-      if (code !== "closed" && code !== "duplicate") { this.refused.push(code); if (this.refused.length > 20) this.refused.shift(); }
+      if (code !== "closed" && code !== "duplicate") { this.refused.push(code); if (this.refused.length > 20) this.refused.shift(); this.refusedBy[code] = (this.refusedBy[code] ?? 0) + 1; }
+      for (const k of Object.keys(this.totals) as Array<keyof typeof this.totals>) this.totals[k] += x.stat[k];
       if (x.peer && this.byDev.get(x.peer.dev) === x) { this.byDev.delete(x.peer.dev); safely(() => this.o.onPeers?.(this.peers()), undefined); }
       // the creator's side: a task out with this helper ends now, so its addresses go back at once
       for (const [id, r] of this.running) if (r.conn === x) { this.running.delete(id); safely(() => r.resolve({ n: r.n, code: "gone" }), undefined); }
@@ -730,6 +759,13 @@ export class LanNode {
     }
   }
 
+  /** 3.2: counts of what this node has done since it started (the open connections included). */
+  stats(): LanStats {
+    const t = { ...this.totals }, open = [...this.byDev.values()].filter((c) => c.open);
+    for (const c of this.conns) for (const k of Object.keys(t) as Array<keyof typeof t>) t[k] += c.stat[k];
+    return { peers: open.length, legacyPeers: open.filter((c) => !c.proto.includes("kdf2")).length, opened: { ...this.opened },
+      frames: { in: t.rxFrames, out: t.txFrames }, bytes: { in: t.rxBytes, out: t.txBytes }, rekeys: t.rekeys, refused: { ...this.refusedBy } };
+  }
   peers(): PeerInfo[] { return [...this.byDev.values()].filter((c) => c.open).map((c) => ({ ...c.peer! })); }
 
   /** Sends a task to a connected helper; `onPage` gets each page as it comes; resolves when the helper ends it or goes. */
