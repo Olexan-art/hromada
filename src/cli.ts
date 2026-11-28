@@ -8,6 +8,7 @@
 //   in the AI client's MCP config:            command "npx", args ["hromada", "mcp", "bridge", "--server", "files"]
 //
 // stdout belongs to MCP in `bridge`: messages go to stderr; results go to stdout (`invite`, `members`, `--version`).
+import { appendFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { bridgeMcp, exposeMcp } from "./mcp.js";
@@ -29,10 +30,14 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
   init    [--name N]                       found a mesh on this computer
   invite  [--ttl 10m] [--addr host:port] [--qr]   print a one-time invite (--qr: also as a QR code for a phone camera)
   join    <invite> [--name N]              join a mesh with an invite
-  mcp expose --as NAME --cmd "COMMAND" [--allow a,b] [--env KEY,KEY]   serve a stdio MCP server to the mesh
-                                           (keeps running; the server gets PATH/HOME-like variables only, plus --env)
-  mcp bridge --server NAME [--peer P] [--repin]   run in the AI client's MCP config instead of the server
-                                           (the first device used is pinned; --peer: device id or credential name)
+  mcp expose --as NAME --cmd "COMMAND" [--allow a,b] [--env KEY,KEY] [--tools t1,t2] [--audit FILE] [--audit-args]
+                                           serve a stdio MCP server to the mesh (keeps running; the server gets
+                                           PATH/HOME-like variables only, plus --env; --tools: only those can be called;
+                                           every call is logged - to stderr, or to FILE as JSON lines, arguments only
+                                           with --audit-args)
+  mcp bridge --server NAME [--peer P] [--repin] [--accept-tools]   run in the AI client's MCP config instead of the
+                                           server (the first device used is pinned, and its tools: when they change,
+                                           calls are held until --accept-tools; --peer: device id or credential name)
   members                                  who is connected now
   top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
   revoke  <name|device>                    founder: a member that may not come back (all its identities)
@@ -86,7 +91,14 @@ async function main() {
       const m = await createMesh(base);
       const allow = flag("allow")?.split(",").map((s) => s.trim()).filter(Boolean);
       const envPass = flag("env")?.split(",").map((s) => s.trim()).filter(Boolean);
-      const unexpose = exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), ...(envPass ? { envPass } : {}), stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
+      // 5.3: the tools members may call, and a log of every call (who, which tool, let through or not)
+      const tools = flag("tools")?.split(",").map((s) => s.trim()).filter(Boolean), audit = flag("audit");
+      const onCall = (e: { member: string; dev: string; tool: string; allowed: boolean; args?: unknown }) => {
+        const rec = { at: new Date().toISOString(), server: as, ...e };
+        if (audit) { try { appendFileSync(audit, JSON.stringify(rec) + "\n", { mode: 0o600 }); } catch (x) { say(`audit log: ${(x as Error).message}`); } }
+        else say(`${rec.at} ${as}: ${e.allowed ? "call" : "REFUSED"} ${e.tool} (${e.member})`);
+      };
+      const unexpose = exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), ...(envPass ? { envPass } : {}), ...(tools ? { tools } : {}), ...(has("audit-args") ? { auditArgs: true } : {}), onCall, stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
       say(`exposing "${as}" to mesh ${m.id} as "${m.name}" (port ${m.port})${allow ? "" : "; every member may start it (--allow narrows that)"}; Ctrl+C stops`);
       // 5.0: running sessions' servers are ended with the command (they were left running)
       const stop = async () => { unexpose(); await m.stop(); process.exit(0); };
@@ -99,7 +111,13 @@ async function main() {
       const m = await createMesh(side);
       try {
         const r = await bridgeMcp(m, { server, ...(flag("peer") ? { peer: flag("peer") } : {}), ...(has("repin") ? { repin: true } : {}),
-          onPeer: (e) => { if (e.pinned === "new") say(`${server}: using ${e.name || "device"} (${e.dev.slice(0, 8)}) and pinned it: --repin to change`); } });
+          onPeer: (e) => { if (e.pinned === "new") say(`${server}: using ${e.name || "device"} (${e.dev.slice(0, 8)}) and pinned it: --repin to change`); },
+          ...(has("accept-tools") ? { acceptTools: true } : {}),
+          onTools: (e) => {
+            if (e.status === "new") say(`${server}: its tools are pinned (${e.hash.slice(0, 12)})`);
+            if (e.status === "changed") say(`${server}: ITS TOOLS CHANGED since they were pinned - their descriptions or schemas. Calls are held. Check them, then run once with --accept-tools`);
+            if (e.status === "accepted") say(`${server}: the new tools are pinned (${e.hash.slice(0, 12)})`);
+          } });
         if (r.code === "ended") say(`${server}: the session ended on the other side`);
       } finally { await m.stop(); }
       process.exit(0);

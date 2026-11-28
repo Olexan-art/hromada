@@ -5,16 +5,18 @@
 //   exposeMcp(mesh, { as: "files", cmd: "python my_mcp_server.py" })     // on the computer with the server
 //   bridgeMcp(mesh, { server: "files" })                                // the AI client starts this instead of the server
 //
-// A stream opens with one line, {"mcp":"<name>"}, and carries the bytes as they are after it: MCP's stdio transport is
-// newline-delimited JSON-RPC, and nothing here reads it. Every member of the mesh may start an exposed server; `allow`
-// narrows that to some members.
+// A stream opens with one line, {"mcp":"<name>"}, then carries MCP's stdio transport: newline-delimited JSON-RPC. 5.3:
+// both ends read it a message at a time - the exposing side to log calls and, with `tools`, let only some through; the
+// bridge to pin the server's tools. Every member may start an exposed server; `allow` narrows that to some members.
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Mesh, MeshMember } from "./mesh.js";
 import { HromadaError, type PeerInfo } from "./proto.js";
 import type { PvStream } from "./stream.js";
+import { canonicalJson } from "./util.js";
 
 export const MCP_KIND = "pvm-mcp";
 const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
@@ -39,6 +41,17 @@ export interface ExposeOptions {
   allow?: string[];
   /** Sessions at once (8): one more is closed at once. */
   maxSessions?: number;
+  /**
+   * 5.3: the tools members may call (names). A call to any other is answered with an error and never reaches the server;
+   * `tools/list` answers only list these; a batch or a line that is not JSON is refused (fail closed). Default: all.
+   */
+  tools?: string[];
+  /** 5.3: every `tools/call` a member makes: who, which tool, whether it was let through. Arguments only with `auditArgs`. */
+  onCall?: (e: { member: string; dev: string; tool: string; allowed: boolean; args?: unknown }) => void;
+  /** 5.3: put the call's arguments in `onCall` (off by default: they can hold anything the client sends). */
+  auditArgs?: boolean;
+  /** 5.3: the longest line (one JSON-RPC message) either way, 16 MB; a longer one ends the session. */
+  maxLine?: number;
   /** A session started or ended (for a log; stderr of the server goes to `stderr`). */
   onSession?: (e: { member: string; event: "start" | "end" | "refused"; code?: number | null }) => void;
   stderr?: Writable;
@@ -96,6 +109,41 @@ function readPins(file: string): Record<string, string> | null {
   try { raw = readFileSync(file, "utf8"); } catch (e) { return (e as { code?: string }).code === "ENOENT" ? {} : null; }
   try { const v: unknown = JSON.parse(raw); return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : null; } catch { return null; }
 }
+/** 5.3: one tools/list page against its pin: kept, pinned now, changed (and not taken), or taken anew. */
+function pinToolsPage(file: string, server: string, dev: string, page: string, hash: string, accept: boolean): "same" | "new" | "changed" | "accepted" {
+  let status: "same" | "new" | "changed" | "accepted" = "changed";
+  const ok = updateLocked(file, (all) => {
+    const cur = Object.hasOwn(all, server) && isRec(all[server]) ? (all[server] as { dev?: unknown; pages?: unknown }) : null;
+    const pages: Record<string, string> = cur && cur.dev === dev && isRec(cur.pages) ? { ...(cur.pages as Record<string, string>) } : {};
+    const had = Object.hasOwn(pages, page) ? pages[page] : undefined;
+    if (had === hash) { status = "same"; return null; }
+    if (had !== undefined && !accept) { status = "changed"; return null; }
+    status = had === undefined ? "new" : "accepted";
+    pages[page] = hash;
+    return { ...all, [server]: { dev, pages } };
+  });
+  // a pin that cannot be read or kept fails closed: the list is not passed as if it were checked
+  return ok ? status : "changed";
+}
+/** 5.3: a JSON file changed under a lock file and written whole; `change` returns the new content, or null to keep it. */
+function updateLocked(file: string, change: (all: Record<string, unknown>) => Record<string, unknown> | null): boolean {
+  const lock = file + ".lock", t0 = Date.now();
+  for (;;) {
+    try { closeSync(openSync(lock, "wx", 0o600)); break; } catch {
+      try { if (Date.now() - statSync(lock).mtimeMs > 10_000) { unlinkSync(lock); continue; } } catch { continue; }
+      if (Date.now() - t0 > 3000) return false;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    const all = readPins(file) as Record<string, unknown> | null;
+    if (all === null) return false;
+    const next = change(all);
+    if (next) { const tmp = file + ".tmp"; writeFileSync(tmp, JSON.stringify(next, null, 1), { mode: 0o600 }); renameSync(tmp, file); }
+    return true;
+  } catch { return false; } finally { try { unlinkSync(lock); } catch { /* gone */ } }
+}
+
 /** 5.2: adds a pin under a lock file, written whole (.tmp, then rename): bridges started at once never lose each other's. */
 function writePin(file: string, server: string, dev: string): boolean {
   const lock = file + ".lock", t0 = Date.now();
@@ -137,6 +185,37 @@ export function serverEnv(pass: readonly string[] = []): NodeJS.ProcessEnv {
   return out;
 }
 
+/** 5.3: a byte stream as lines (without the newline); a line longer than `max` stops it and calls `overflow`. */
+class Lines {
+  private parts: Buffer[] = []; private len = 0; private dead = false;
+  constructor(private max: number, private line: (l: Buffer) => void, private overflow: () => void) {}
+  push(d: Buffer) {
+    let at = 0;
+    while (!this.dead) {
+      const i = d.indexOf(10, at);
+      if (i < 0) {
+        const rest = d.subarray(at); this.len += rest.length;
+        if (this.len > this.max) { this.dead = true; this.parts = []; this.overflow(); return; }
+        if (rest.length) this.parts.push(Buffer.from(rest));
+        return;
+      }
+      const part = d.subarray(at, i), l = this.parts.length ? Buffer.concat([...this.parts, part]) : part;
+      this.parts = []; this.len = 0; at = i + 1;
+      if (l.length > this.max) { this.dead = true; this.overflow(); return; }
+      this.line(l);
+    }
+  }
+}
+const NL = Buffer.from("\n");
+const parse = (l: Buffer): unknown => { try { return JSON.parse(l.toString("utf8")); } catch { return undefined; } };
+const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const rpcError = (id: unknown, code: number, message: string) => Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }) + "\n");
+/** 5.3: the hash a tools/list page is pinned by: every field of every tool (description, inputSchema...), keys sorted, tools by name. */
+export function toolsHash(tools: unknown[]): string {
+  const sorted = [...tools].sort((a, b) => String(isRec(a) ? a.name : "").localeCompare(String(isRec(b) ? b.name : "")));
+  return createHash("sha256").update(canonicalJson(sorted)).digest("hex");
+}
+
 /**
  * 5.0: ends a session's server and whatever it started. With `shell: true` the child is the shell: on Windows `kill()` ended
  * cmd.exe and left the server itself running; now the whole tree goes (taskkill /T), and on other systems the process group.
@@ -172,19 +251,53 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
   o.onSession?.({ member: who, event: "start" });
   child.stdin!.on("error", () => {});
   // 5.2: a member cannot make this process hold more than 16 MB its server has not read (it streamed gigabytes before)
+  let over = false;
+  const stop = () => { if (over) return; over = true; o.onSession?.({ member: who, event: "refused" }); if (!s.ended) s.end(); killTree(child); };
   const feed = (d: Buffer) => {
-    if (child.stdin!.writableLength + d.length > MAX_UNREAD) { o.onSession?.({ member: who, event: "refused" }); if (!s.ended) s.end(); killTree(child); return; }
+    if (over) return;
+    if (child.stdin!.writableLength + d.length > MAX_UNREAD) return stop();
     child.stdin!.write(d);
   };
-  if (h.rest.length) feed(h.rest);
-  s.on("data", feed);
+  // 5.3: each message is read: calls are logged, and with `tools` only the listed ones reach the server
+  const allowed = o.tools ? new Set(o.tools) : null, lists = new Set<string>();
+  const fromClient = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+    const m = parse(line);
+    if (m === undefined) { if (allowed) return stop(); return feed(Buffer.concat([line, NL])); } // fail closed with a list
+    if (Array.isArray(m)) {
+      if (allowed) { s.write(rpcError(null, -32600, "hromada: batches are not taken when the exposed tools are limited")); return; }
+      for (const x of m) if (isRec(x) && x.method === "tools/call") o.onCall?.({ member: who, dev, tool: String(isRec(x.params) ? x.params.name : ""), allowed: true, ...(o.auditArgs && isRec(x.params) ? { args: x.params.arguments } : {}) });
+      return feed(Buffer.concat([line, NL]));
+    }
+    if (isRec(m) && m.method === "tools/call") {
+      const tool = isRec(m.params) && typeof m.params.name === "string" ? m.params.name : "", ok = !allowed || allowed.has(tool);
+      o.onCall?.({ member: who, dev, tool, allowed: ok, ...(o.auditArgs && isRec(m.params) ? { args: m.params.arguments } : {}) });
+      if (!ok) { if (m.id !== undefined) s.write(rpcError(m.id, -32602, `hromada: the tool "${tool}" is not exposed`)); return; }
+    }
+    if (allowed && isRec(m) && m.method === "tools/list" && m.id !== undefined) lists.add(JSON.stringify(m.id));
+    feed(Buffer.concat([line, NL]));
+  }, stop);
+  if (h.rest.length) fromClient.push(h.rest);
+  s.on("data", (d: Buffer) => fromClient.push(d));
   // the client closed its side: 2 s for the server to finish; the member gone or revoked: at once
   s.on("end", () => {
     child.stdin!.end();
     const here = mesh.node.peers().some((p) => p.dev === dev);
     if (here) setTimeout(() => killTree(child), 2000).unref(); else killTree(child);
   });
-  into(child.stdout!, s);
+  if (!allowed) into(child.stdout!, s);
+  else {
+    // 5.3: the answer to tools/list lists the exposed tools only
+    const out = (b: Buffer) => { if (s.ended) return; if (!s.write(b)) { child.stdout!.pause(); s.once("drain", () => child.stdout!.resume()); } };
+    const fromServer = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+      const m = parse(line);
+      if (isRec(m) && m.id !== undefined && lists.delete(JSON.stringify(m.id)) && isRec(m.result) && Array.isArray(m.result.tools)) {
+        m.result.tools = m.result.tools.filter((t) => isRec(t) && typeof t.name === "string" && allowed.has(t.name));
+        return out(Buffer.from(JSON.stringify(m) + "\n"));
+      }
+      out(Buffer.concat([line, NL]));
+    }, stop);
+    child.stdout!.on("data", (d: Buffer) => fromServer.push(d));
+  }
   child.stderr!.on("data", (d: Buffer) => o.stderr?.write(d));
   const done = (code: number | null) => { x.owner.delete(child); if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
   child.on("exit", (code) => done(code));
@@ -202,6 +315,19 @@ export interface BridgeOptions {
   peer?: string;
   /** 5.2: forget the device this server is pinned to and take `peer` (or the one member exposing it) instead. */
   repin?: boolean;
+  /**
+   * 5.3: the server's tools are pinned too: the hash of every tools/list answer (names, descriptions, input schemas,
+   * everything) is kept beside the device pin. When it changes - a server that rewrote a tool's description to steer the
+   * model, or swapped its schema - the client gets an error instead of the new list, and calls in that session are
+   * refused, until the bridge runs with `acceptTools` once. On by default; `pinTools: false` turns it off.
+   */
+  pinTools?: boolean;
+  /** 5.3: take the server's current tools as the pinned ones (after checking them). */
+  acceptTools?: boolean;
+  /** 5.3: what happened to the tools pin: kept, a first pin, changed (refused), or accepted. */
+  onTools?: (e: { status: "same" | "new" | "changed" | "accepted"; hash: string }) => void;
+  /** 5.3: the longest line either way (16 MB); a longer one ends the session. */
+  maxLine?: number;
   /** 5.2: told which device the session goes to (for a log on stderr: stdout belongs to the client). */
   onPeer?: (e: { dev: string; name: string; pinned: "kept" | "new" | "none" }) => void;
   /** How long to wait for such a member (30 s). */
@@ -250,10 +376,37 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
     // has been quiet for `drainMs` (1.5 s). Before, it closed at once and a piped one-shot request got no answer.
     const closeWhenQuiet = () => { if (quiet) clearTimeout(quiet); quiet = setTimeout(() => { if (!s.ended) s.end(); }, o.drainMs ?? 1500); };
     // 5.2: what the server sends faster than the client reads is held up to 16 MB, then the session ends
-    s.on("data", (d: Buffer) => { if (output.writableLength > MAX_UNREAD) { if (!s.ended) s.end(); return; } output.write(d); if (closed) closeWhenQuiet(); });
+    const toClient = (b: Buffer) => { if (output.writableLength > MAX_UNREAD) { if (!s.ended) s.end(); return; } output.write(b); };
+    // 5.3: the tools pin - which requests are tools/list (and for which page), and what their answers hash to
+    const pinTools = o.pinTools !== false, lists = new Map<string, string>(), toolsFile = join(mesh.dir, "mcp-tools.json");
+    let toolsChanged = false;
+    const fromServer = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+      const m = pinTools ? parse(line) : undefined, key = isRec(m) && m.id !== undefined ? JSON.stringify(m.id) : "";
+      if (key && lists.has(key) && isRec(m) && isRec(m.result) && Array.isArray(m.result.tools)) {
+        const page = lists.get(key)!; lists.delete(key);
+        const hash = toolsHash(m.result.tools as unknown[]), status = pinToolsPage(toolsFile, o.server, dev, page, hash, !!o.acceptTools);
+        o.onTools?.({ status, hash });
+        if (status === "changed") {
+          toolsChanged = true;
+          return toClient(rpcError(m.id, -32001, `hromada: the tools of "${o.server}" changed since they were pinned (descriptions or schemas). Check them, then run the bridge once with --accept-tools`));
+        }
+      }
+      toClient(Buffer.concat([line, NL]));
+    }, () => { if (!s.ended) s.end(); });
+    s.on("data", (d: Buffer) => { fromServer.push(d); if (closed) closeWhenQuiet(); });
     s.on("end", () => { if (quiet) clearTimeout(quiet); input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
     input.on("end", () => { closed = true; closeWhenQuiet(); });
-    into(input, s);
+    const toServer = (b: Buffer) => { if (s.ended) return; if (!s.write(b)) { input.pause(); s.once("drain", () => input.resume()); } };
+    const fromClient = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+      if (pinTools) {
+        const m = parse(line);
+        if (isRec(m) && m.method === "tools/list" && m.id !== undefined) lists.set(JSON.stringify(m.id), isRec(m.params) && typeof m.params.cursor === "string" ? m.params.cursor : "");
+        // fail closed: after a changed tools list, no call of this session reaches the server
+        if (toolsChanged && isRec(m) && m.method === "tools/call") { if (m.id !== undefined) toClient(rpcError(m.id, -32001, `hromada: the tools of "${o.server}" changed; calls are held until --accept-tools`)); return; }
+      }
+      toServer(Buffer.concat([line, NL]));
+    }, () => { if (!s.ended) s.end(); });
+    input.on("data", (d: Buffer) => fromClient.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
     input.resume();
   });
 }

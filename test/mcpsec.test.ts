@@ -77,7 +77,8 @@ test("a member cannot make the exposing process hold what the server does not re
   // a second session from the same member: over its share
   const r2 = bridgeMcp(L, { server: "files", stdin: new PassThrough(), stdout: new PassThrough() });
   assert.deepEqual(await r2, { code: "ended" }, "the second session is refused");
-  const chunk = Buffer.alloc(1024 * 1024, 120);
+  // lines of 1 MB: under the bridge's line limit, so they reach the exposing side
+  const chunk = Buffer.concat([Buffer.alloc(1024 * 1024 - 1, 120), Buffer.from([10])]);
   for (let i = 0; i < 40; i++) stdin.write(chunk);
   assert.deepEqual(await run, { code: "ended" }, "40 MB that nobody reads end the session");
   assert.ok(events.filter((e) => e === "refused").length >= 2, events.join());

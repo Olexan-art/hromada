@@ -47,6 +47,9 @@ or a stream: `const s = mesh.node.openStream(dev, "backup"); s.write(chunk)` (re
 **Send a file, only the changes:** `import { dropSend, dropReceive } from "hromada/drop"`; receiver: `dropReceive(mesh, { into })`;
 sender: `await dropSend(mesh, "nas", "./big.bin")` -> `{ reused, sentBytes }`. CLI: `hromada drop receive` / `drop send <file> --to <member>`.
 
+**Expose only some tools, log calls:** `exposeMcp(mesh, { as, cmd, tools: ["read_file"], onCall: (e) => log(e) })`; CLI
+`--tools read_file --audit calls.jsonl`. The bridge pins the server's tools; after a legitimate change: `--accept-tools`.
+
 **Hide who is in the mesh:** `createMesh({ dir, hideIdentity: true })` on the founder (every member must run 5.1+).
 
 **Internet without LAN:** pass `relay: { host, port }` (run `startRelay()` from `hromada/relay` on any VPS both reach) or

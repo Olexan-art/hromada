@@ -52,7 +52,9 @@ invite --qr` shows the invite as a QR code.
 
 The bridge runs where the client expects the server and carries its stdio over the mesh. It pins the device it first
 used (no other member that advertises `files` ever gets your session); the server gets PATH/HOME-like variables only
-(`--env KEY` passes more), so your API keys stay where they are. `npx hromada top` shows who
+(`--env KEY` passes more), so your API keys stay where they are. `--tools read_file,list_dir` exposes only those tools;
+the bridge pins the server's tool definitions too (a changed description holds calls until `--accept-tools`), and
+every call is logged (`--audit calls.jsonl`). `npx hromada top` shows who
 is connected, how (LAN, direct, DHT, relay), the round trip and MB/s; the founder can revoke a member from there.
 
 ## What you get
@@ -110,7 +112,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 96 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 99 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only

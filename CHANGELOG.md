@@ -3,6 +3,23 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.3.0 - unreleased
+
+Least privilege and tamper evidence for exposed MCP servers (`test/mcp53.test.ts`):
+
+- **`--tools read_file,list_dir`** (`exposeMcp({ tools })`): only those tools can be called. Another `tools/call` is
+  answered with an error by hromada and never reaches the server; the `tools/list` answer lists the exposed tools only.
+  Fail closed: with a list, a JSON-RPC batch is refused whole and a line that is not JSON ends the session.
+- **The server's tools are pinned on the client's side.** The bridge keeps the hash of every `tools/list` answer - every
+  field of every tool, descriptions and input schemas included (`mcp-tools.json` beside the device pins). When it
+  changes - a "rug pull" that rewrites a description to steer the model, or swaps a schema - the client gets an error
+  instead of the new list, and calls in that session are held; `--accept-tools` (`acceptTools`) takes the new tools
+  after a look. `pinTools: false` turns it off.
+- **A log of calls**: who called which tool, and whether it was let through (`onCall`; on the command line to stderr,
+  or `--audit FILE` as JSON lines, 0600). Arguments only with `--audit-args` (`auditArgs`): they can hold anything.
+- Both ends read MCP's newline-delimited JSON-RPC a message at a time; a line longer than 16 MB (`maxLine`) ends the
+  session.
+
 ## 5.2.0 - 2026-11-28
 
 MCP security review (docs/AUDIT-5.0.md, section "MCP, 5.2"; `test/mcpsec.test.ts`):
