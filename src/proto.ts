@@ -1,4 +1,5 @@
 // pvlink: the protocol's constants, options, result and error types, and the timings (shared by every module).
+import { createCipheriv } from "node:crypto";
 import type { CrawlCopy } from "./conn.js";
 
 /** A packed block of records as it travels (`codec` names the format; the protocol does not read the payload). */
@@ -22,11 +23,14 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
  *  rk1  - keys renewed during a long connection
  *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
- *  aead2 - frames sealed with ChaCha20-Poly1305 from node:crypto (12-byte nonce), many times faster than the JS XChaCha (3.7)
+ *  aead2 - frames sealed with AES-256-GCM from node:crypto (12-byte nonce from the counter), many times faster than the JS
+ *          XChaCha (3.7.1; 3.7.0 used ChaCha20-Poly1305, which Electron's BoringSSL does not have)
  *  ph1  - this side answers a private hello (3.6); counted in stats() to know when privateHello can be turned on
  *  hs2  - the keys from a Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256) bound to both hellos (3.5)
  */
-export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "aead2"] as const;
+/** 3.7.1: aead2 is said only where AES-256-GCM really works here (it does in Node and in Electron's BoringSSL). */
+export const AEAD2 = (() => { try { const k = Buffer.alloc(32), n = Buffer.alloc(12), c = createCipheriv("aes-256-gcm", k, n); c.update(Buffer.from([1])); c.final(); c.getAuthTag(); return true; } catch { return false; } })();
+export const PROTO_CAPS: readonly string[] = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", ...(AEAD2 ? ["aead2"] : [])];
 /** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */

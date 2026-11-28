@@ -3,11 +3,17 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.7.1 - 2026-11-28
+
+- `aead2` is AES-256-GCM, not ChaCha20-Poly1305: Electron's BoringSSL has no ChaCha20-Poly1305 in `createCipheriv`
+  (checked in GLLmolfar's own Electron 45: "Unknown cipher"), so 3.7.0 would have broken connections inside the app. A
+  node says `aead2` only when the cipher works where it runs (`AEAD2`). 3.7.0 was never in a released app.
+
 ## 3.7.0 - 2026-11-28
 
 From an outside review, each finding with a test (`test/review.test.ts`):
 
-- `aead2`: frames sealed with node:crypto's ChaCha20-Poly1305 between current peers. 100 MB between two nodes in one
+- `aead2`: frames sealed with node:crypto's ChaCha20-Poly1305 between current peers (replaced by AES-256-GCM in 3.7.1). 100 MB between two nodes in one
   process: 132 MB/s (42 before), 111 MB/s over a 50 ms round trip.
 - Resume without holes: the note beside a part keeps `contig`, the bytes whole from its start, and a transfer that stops
   cuts its part to it; resuming at the part's size could skip a hole left by chunks in flight.

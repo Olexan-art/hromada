@@ -110,7 +110,7 @@ export class Conn {
   private isRevoked?: (peer: PeerInfo) => boolean;
   /** 3.7: the peer's credential expiry (ms): checked with every heartbeat, not only at the handshake. */
   private peerExp = Infinity;
-  /** 3.7 (aead2, both said it): frames sealed with node:crypto's ChaCha20-Poly1305 (12-byte nonce from the counter). */
+  /** 3.7.1 (aead2, both said it): frames sealed with node:crypto's AES-256-GCM (12-byte nonce from the counter, unique per key). */
   private native = false;
   private paused = false;
   /**
@@ -162,13 +162,13 @@ export class Conn {
   }
   private seal(pt: Uint8Array) {
     if (!this.native) return this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(pt));
-    const c = createCipheriv("chacha20-poly1305", this.sendKey!, nonce12(this.sendN++), { authTagLength: 16 });
+    const c = createCipheriv("aes-256-gcm", this.sendKey!, nonce12(this.sendN++), { authTagLength: 16 });
     this.frame(Buffer.concat([c.update(pt), c.final(), c.getAuthTag()]));
   }
   private unseal(f: Uint8Array): Uint8Array {
     if (!this.native) return xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f);
     if (f.length < 16) throw new Error("short frame");
-    const d = createDecipheriv("chacha20-poly1305", this.recvKey!, nonce12(this.recvN++), { authTagLength: 16 });
+    const d = createDecipheriv("aes-256-gcm", this.recvKey!, nonce12(this.recvN++), { authTagLength: 16 });
     d.setAuthTag(f.subarray(f.length - 16));
     return Buffer.concat([d.update(f.subarray(0, f.length - 16)), d.final()]);
   }

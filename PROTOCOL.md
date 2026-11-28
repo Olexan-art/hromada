@@ -95,8 +95,8 @@ Plaintext is either JSON (a message, section 6) or binary, starting with `0x01`:
 | 1, block | `0x01 | 1 | crawlId u32 | batch u32 | codec u8 | payload` | bin1 |
 | 2, file chunk | `0x01 | 2 | transfer id u32 | chunk index u32 | data` | file1 |
 
-**aead2 (3.7, both hellos list it):** the same keys and counters seal frames with ChaCha20-Poly1305 (RFC 8439, as node:crypto
-has it) and a 12-byte nonce, four zero bytes then the counter big-endian; the hi itself is the first frame sealed so.
+**aead2 (3.7, both hellos list it):** the same keys and counters seal frames with AES-256-GCM (node:crypto; hardware-accelerated,
+and present in Electron's BoringSSL, where ChaCha20-Poly1305 is not) and a 12-byte nonce, four zero bytes then the counter big-endian; the hi itself is the first frame sealed so.
 
 A binary frame before the connection is open ends it. A binary type this version does not know is ignored (3.1.1).
 
@@ -143,7 +143,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | file1 | 3.1 | file transfer |
 | hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
 | ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
-| aead2 | 3.7 | frames sealed with ChaCha20-Poly1305 (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
+| aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
 (`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.

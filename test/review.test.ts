@@ -16,7 +16,7 @@ const pair = (a: Partial<LanOptions> = {}, b: Partial<LanOptions> = {}, da = tes
   return { A, B, da, db };
 };
 
-test("aead2: current peers seal frames with node:crypto ChaCha20-Poly1305; a peer without it gets the JS XChaCha, both work", async (t) => {
+test("aead2: current peers seal frames with node:crypto AES-256-GCM; a peer without it gets the JS XChaCha, both work", async (t) => {
   for (const proto of [undefined, ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1"]]) {
     const got: unknown[] = [];
     const { A, B } = pair(proto ? { protocol: proto } : {}, { onPages: async (_p, _c, r) => { got.push(...r); return true; } });
