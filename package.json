@@ -85,7 +85,7 @@
     "typescript": "7.0.2"
   },
   "bin": {
-    "hromada": "./dist/cli.js"
+    "hromada": "dist/cli.js"
   },
   "keywords": [
     "p2p",
