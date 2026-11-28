@@ -45,6 +45,9 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 - **Relay -> direct**: connections carry their link type (`direct`, `dht`, `relay`, `other`); with the new addition `lk1`
   a direct connection takes a relayed one's place on both sides. A peer connected directly is no longer dialled again at
   every LAN announcement (it was, every 3 s, with a private beacon). `near` is true only for private addresses.
+- `PeerNode.startDiscovery(port?)`: LAN discovery for a node started without it (for instance once a relayed
+  connection is up). `tools/field-check`: a one-file program (`build.cjs` makes a single executable with Node inside) that
+  checks the relay -> direct upgrade between two real computers, one double-click on each.
 - `hromada top`: members, link, round trip, MB/s each way, open streams; the founder revokes with `r`. `hromada revoke
   <name|device>`. `members`, `top`, `revoke` and `bridge` take a free identity (they run beside `expose`).
 - `PeerNode.links()`, `Mesh.rtt(dev)`; `HromadaError.hint` and `ERROR_HINTS` (what to do, for every code); the command

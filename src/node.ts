@@ -85,7 +85,17 @@ export class PeerNode {
     await new Promise<void>((r) => { const busy = () => srv.listen(0, () => r()); srv.once("error", busy); srv.listen(want, () => { srv.off("error", busy); r(); }); });
     this.port = (this.server.address() as net.AddressInfo).port;
     const dport = this.o.discoveryPort ?? LAN_DISCOVERY_PORT;
-    if (dport) {
+    if (dport) await this.startDiscovery(dport);
+  }
+
+  /**
+   * 5.0: LAN discovery on `port` (announcements every 3 s, peers heard are dialled), for a node started without it
+   * (`discoveryPort: 0`) - for instance once a relayed connection is up. Does nothing when discovery already runs.
+   */
+  async startDiscovery(port: number = LAN_DISCOVERY_PORT): Promise<void> {
+    if (this.udp || !this.alive || !port) return;
+    const dport = port;
+    {
       const u = dgram.createSocket({ type: "udp4", reuseAddr: true });
       this.udp = u;
       u.on("error", () => {}); // a busy port or no network: this computer simply is not found this way
