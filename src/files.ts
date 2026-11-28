@@ -170,7 +170,9 @@ export class FileService {
       const reply = this.waitFile(dev + "|fileReply|" + id, timeout, c);
       c.send({ t: "fileOffer", f: meta });
       const r = await reply;
-      if (!r) return done(false, "timeout");
+      // no answer: "gone" when the connection ended (connEnded answers the wait with null), "timeout" only while it is open -
+      // the other waits below already told the two apart; a peer that went before answering read as a timeout
+      if (!r) return done(false, c.open ? "timeout" : "gone");
       if (!r.ok) return done(false, r.code || "refused");
       const total = Math.ceil(size / chunk), from = Math.min(total, Math.floor((Number(r.have) || 0) / chunk)), win = Math.max(1, o.window ?? 16);
       let next = from, failed = false, sent = 0;
