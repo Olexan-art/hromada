@@ -89,7 +89,8 @@ test("chaos: the connection dropped during a call, a stream, a fetch and a file 
   assert.ok(await until(() => B2.peers().length === 1));
   B2.serve("gm-slow", () => true, () => new Promise((r) => setTimeout(() => r(1), 60_000).unref()));
   let streamEnded = false; B2.onStream("gm-log", (_p, s) => s.on("data", () => {}));
-  const data = randomBytes(8 * 1024 * 1024); writeFileSync(join(d, "src.bin"), data);
+  // large enough that no machine finishes it before the cut (8 MB did, on a fast Mac)
+  const data = randomBytes(64 * 1024 * 1024); writeFileSync(join(d, "src.bin"), data);
   const m = await makeManifest(join(d, "src.bin"), testDevice("owner"), { chunk: 64 * 1024 });
   B2.share(m, join(d, "src.bin"));
 
