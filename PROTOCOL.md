@@ -45,7 +45,9 @@ below (24-byte nonces, counters from 0), exactly as the older keys do.
 credential, no key. When either first frame is private, both sides run the Noise XX above with the prologue
 `"pv-lan/1 hs2 private" || initiator's first frame || responder's first frame`, and each side's credential
 (`{"cred","csig"}`, JSON) travels as the encrypted payload of its Noise message (the responder's in message 2, the
-initiator's in message 3, after the responder's was checked). A peer without hs2 is refused (`old_peer`): a private
+initiator's in message 3, after the responder's credential and its Noise static key were both checked; 3.8: before, the
+static key was compared only after message 3 had gone, so an active man in the middle holding someone else's valid
+credential could receive the initiator's). Message 1 carries no payload. A peer without hs2 is refused (`old_peer`): a private
 hello is for when every peer is 3.6 or later (`requireProto: ["hs2"]`).
 
 **Without hs2 (older peers):** each side answers with a **proof** frame:
