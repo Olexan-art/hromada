@@ -1,10 +1,7 @@
 name: ci
+# GitHub is a backup of this repository: the tests run locally (npm test). Start this by hand when wanted.
 on:
-  schedule:
-    - cron: "17 3 * * *"
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 jobs:
   test:
     strategy:
@@ -24,13 +21,3 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm pack --dry-run
-  nightly-fuzz:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci
-      - run: node --import tsx --test test/p0.test.ts
