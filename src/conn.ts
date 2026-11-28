@@ -171,10 +171,10 @@ export class Conn {
     this.stat.txFrames++; this.stat.txBytes += 4 + len;
     const head = Buffer.allocUnsafe(4); head.writeUInt32BE(len, 0);
     this.sock.cork?.();
-    let ok: unknown = this.sock.write(head);
-    for (const p of parts) ok = this.sock.write(p);
+    let blocked = this.sock.write(head) === false;
+    for (const p of parts) if (this.sock.write(p) === false) blocked = true;
     this.sock.uncork?.();
-    if (ok === false) this.blocked = true;
+    if (blocked) this.blocked = true;
   }
   private sentUnderKey = 0;
   /** pvlink 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
@@ -315,6 +315,7 @@ export class Conn {
     }
     m = raw as Msg;
     if (m.t === "ping") return;
+    if ((m.t as string) === "bye") return this.end("closed");
     if (m.t === "rk") {
       this.stat.rekeys++;
       if (!this.ready || !this.proto.includes("rk1")) return this.end("bad_frame");
@@ -337,8 +338,14 @@ export class Conn {
       this.sendKeyAt = Date.now();
       clearTimeout(this.hsTimer);
       if (this.isRevoked && this.peerHello && this.isRevoked(this.peerHello.peer)) { this.ready = false; return this.end("revoked"); }
+      let lastTick = Date.now();
       this.beat = setInterval(() => {
-        if (Date.now() - this.lastRx > this.tm.silentMs) return this.end("timeout");
+        // 4.1: a gap of more than two beats means this computer slept (a closed lid): the peer gets five seconds to answer a
+        // ping before the silence counts, instead of being dropped on the first tick after waking
+        const now = Date.now();
+        if (now - lastTick > 2 * this.tm.pingMs) this.lastRx = Math.max(this.lastRx, now - this.tm.silentMs + 5000);
+        lastTick = now;
+        if (now - this.lastRx > this.tm.silentMs) return this.end("timeout");
         // 3.7: a credential that expired, or was revoked, during the connection ends it
         if (this.now() >= this.peerExp) return this.end("expired");
         if (this.peer && this.isRevoked) { let r = false; try { r = this.isRevoked(this.peer); } catch { r = false; } if (r) return this.end("revoked"); }

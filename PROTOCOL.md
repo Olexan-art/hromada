@@ -6,8 +6,9 @@ Version of this document: the protocol as pvlink 4.0 speaks it. The wire protoco
 ## 1. Transports and discovery
 
 **Relay (3.9).** Where neither the local network nor holepunching works, two nodes open TCP to a relay and send 64 hex
-characters - the room, SHA-256 of their two device ids sorted and an optional secret - and a newline; the relay joins
-the two of a room byte for byte, and the pvlink connection runs through it unchanged.
+characters - the room, SHA-256 of their two device ids sorted and an optional secret - and a newline; when the second
+client of a room comes, the relay sends both `OK\n` (4.0.1) and joins them byte for byte; each starts its pvlink handshake
+only after OK.
 
 A connection is any ordered, reliable byte stream (`Wire`): a TCP socket on the local network, or a Hyperswarm stream
 (Noise-encrypted by Hyperswarm itself; pvlink adds its own layer on top regardless).
@@ -151,6 +152,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
 | mf1 | 4.0 | `cget` {id, f, i}, binary type 3 (0x01, 3, id u32, chunk) or `cnone` {id}: chunks of a file a signed manifest describes |
 | st1 | 4.0 | `sopen` {id, s}, binary type 4 (0x01, 4, id u32, data), `sclose` {id}: streams |
+| (bye) | 4.1 | `bye`: the peer is closing; in-flight work ends at once (a type older peers ignore) |
 | rpc1 | 3.9 | `rpc` {id, m, b} and `rpcr` {id, ok, b?, code?}: a call and its answer |
 | aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 

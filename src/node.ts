@@ -5,6 +5,8 @@
 // Addresses: a peer's address lives in its socket and nowhere else. Peers are known by device id; no event, error,
 // status, statistic or log line this module produces carries an address.
 import dgram from "node:dgram";
+import os from "node:os";
+import { createHmac } from "node:crypto";
 import net from "node:net";
 import { CORE_CHECKS, isObj, safely } from "./checks.js";
 import { devOf } from "./cred.js";
@@ -36,7 +38,7 @@ export class PeerNode {
   private handlers = new Map<string, Handler>();
 
   private swarm = new SwarmFiles((dev) => this.connOf(dev));
-  private streams = new Streams((dev) => this.connOf(dev));
+  private streams = new Streams((dev) => this.connOf(dev), () => { const me = this.o.self(); return me ? devOf(me) : ""; });
   /** 4.0 (mf1): serves a file's chunks to peers that ask (all, or only `have` of a partial file). */
   share(m: FileManifest, path: string, have?: Iterable<number>) { this.swarm.share(m, path, have); }
   unshare(sha256: string) { this.swarm.unshare(sha256); }
@@ -87,8 +89,10 @@ export class PeerNode {
       await new Promise<void>((r) => u.bind(dport, () => { try { u.setBroadcast(true); } catch { /* no broadcast here */ } r(); }));
       const announce = () => {
         const me = this.o.self(); if (!me) return;
-        const m = Buffer.from(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, d: devOf(me), port: this.port }));
-        u.send(m, dport, this.o.broadcastTo ?? "255.255.255.255", () => {});
+        const m = Buffer.from(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, d: this.beaconOf(devOf(me)), port: this.port }));
+        // 4.1: to every real IPv4 subnet's broadcast address as well (with a VPN, Docker or WSL up, 255.255.255.255 often
+        // leaves through a virtual adapter and two laptops on one Wi-Fi never hear each other)
+        for (const to of this.o.broadcastTo ? [this.o.broadcastTo] : broadcastAddresses()) u.send(m, dport, to, () => {});
       };
       announce();
       this.timer = setInterval(announce, this.o.announceMs ?? 3000);
@@ -103,7 +107,7 @@ export class PeerNode {
     const a = parsed as { p?: unknown; v?: unknown; d?: unknown; port?: unknown };
     // 3.7: a port that is a port, and at most 16 dials at once (an announcement is unauthenticated: anyone can send one)
     if (!me || a.p !== "pv-lan" || a.v !== LAN_PROTO || typeof a.d !== "string" || a.d.length > 64 || !Number.isInteger(a.port) || (a.port as number) < 1 || (a.port as number) > 65535 || this.dialing.size >= 16) return;
-    const mine = devOf(me);
+    const mine = this.beaconOf(devOf(me));
     if (a.d === mine || this.byDev.has(a.d) || this.dialing.has(a.d) || !(mine < a.d)) return;
     const d = a.d as string, port = a.port as number;
     this.dialing.add(d);
@@ -285,7 +289,20 @@ export class PeerNode {
   /** 3.8: the devices this node would dial again if they went (never their addresses). */
   rememberedPeers(): string[] { return [...this.remembered.keys()]; }
 
+  /**
+   * 4.1 (`privateBeacon`): the announcement names not the device but a token that changes every minute, HMAC-SHA256 of the
+   * device id with the minute, keyed by the issuers' keys - only members can tell a token is a member's, and nobody can
+   * follow one device from minute to minute. Older peers read it as a device id and still dial.
+   */
+  private beaconOf(dev: string): string {
+    if (!this.o.privateBeacon) return dev;
+    const key = Buffer.concat(this.o.issuers.map((k) => Buffer.from(k)));
+    return createHmac("sha256", key).update(dev + "|" + Math.floor(this.now() / 60_000)).digest("base64url").slice(0, 22);
+  }
+
   async stop(): Promise<void> {
+    // 4.1: a "bye" first, so peers end in-flight work at once instead of waiting for the socket to close or time out
+    for (const c of this.conns) if (c.open) c.send({ t: "bye" } as unknown as Msg);
     this.alive = false;
     for (const r of this.remembered.values()) if (r.timer) clearTimeout(r.timer);
     this.remembered.clear();
@@ -296,4 +313,16 @@ export class PeerNode {
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
     this.server = null;
   }
+}
+
+/** 4.1: the broadcast address of every IPv4 interface that is up and not internal, and the limited broadcast. */
+export function broadcastAddresses(): string[] {
+  const out = new Set<string>(["255.255.255.255"]);
+  for (const list of Object.values(os.networkInterfaces())) for (const i of list ?? []) {
+    if (i.family !== "IPv4" || i.internal || !i.netmask) continue;
+    const a = i.address.split(".").map(Number), m = i.netmask.split(".").map(Number);
+    if (a.length !== 4 || m.length !== 4) continue;
+    out.add(a.map((x, k) => (x | (~m[k]! & 255)) & 255).join("."));
+  }
+  return [...out];
 }

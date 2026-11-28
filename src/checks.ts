@@ -23,6 +23,8 @@ export const CORE_CHECKS: Record<string, Check> = {
   fileEnd: (m) => isU32(m.id),
   fileDone: (m) => isU32(m.id) && typeof m.ok === "boolean",
   // 3.9: a call and its answer (rpc1)
+  // 4.1: the peer is closing (in-flight work ends at once)
+  bye: () => true,
   rpc: (m) => isU32(m.id) && typeof m.m === "string" && /^[a-z][a-z0-9-]{1,40}$/.test(m.m as string),
   rpcr: (m) => isU32(m.id) && typeof m.ok === "boolean" && optStr(m.code, 64),
   // 4.0: chunks of a shared file (mf1) and streams (st1)

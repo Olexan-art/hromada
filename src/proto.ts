@@ -138,6 +138,8 @@ export interface LanOptions {
   isRevoked?: (peer: PeerInfo) => boolean;
   /** 3.8: dial a peer this node dialled again when it goes, with a growing wait (1 s doubling to 60 s). */
   reconnect?: boolean | { maxDelayMs?: number };
+  /** 4.1: LAN announcements carry a token that changes every minute instead of the device id. */
+  privateBeacon?: boolean;
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }

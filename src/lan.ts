@@ -6,5 +6,6 @@ export { CORE_CHECKS } from "./checks.js";
 export { checkPeerCred } from "./cred.js";
 export type { CrawlCopy, Wire } from "./conn.js";
 export { PeerNode } from "./node.js";
-export { checkManifest, makeManifest, type FileManifest, type SwarmFetchResult } from "./swarmfile.js";
+export { broadcastAddresses } from "./node.js";
+export { checkManifest, makeManifest, signManifest, type FileManifest, type SwarmFetchResult } from "./swarmfile.js";
 export { PvStream } from "./stream.js";

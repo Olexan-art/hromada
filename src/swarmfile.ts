@@ -7,7 +7,7 @@
 //   binary type 3: 0x01 | 3 | id u32 | data  the chunk
 //   cnone {id}                               JSON, this peer does not have it
 import { createHash } from "node:crypto";
-import { open, rename, rm, type FileHandle } from "node:fs/promises";
+import { lstat, open, rename, rm, type FileHandle } from "node:fs/promises";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { isU32, safely } from "./checks.js";
 import type { Conn, Msg } from "./conn.js";
@@ -38,6 +38,17 @@ export async function makeManifest(path: string, owner: { dev: string; devSeed: 
   } finally { await fh.close(); }
 }
 
+/**
+ * 4.1: signs a manifest from a description already at hand - recpack's archive manifest has the file's size, chunk size
+ * and the SHA-256 of every chunk and of the whole - so a 20 GB file is not read again to be shared.
+ */
+export function signManifest(desc: { name: string; size: number; chunk: number; sha256: string; chunks: Array<string | { sha256: string }> }, owner: { dev: string; devSeed: Uint8Array }): FileManifest {
+  const m: Omit<FileManifest, "sig"> = { v: 1, name: desc.name, size: desc.size, chunk: desc.chunk, sha256: desc.sha256, chunks: desc.chunks.map((c) => (typeof c === "string" ? c : c.sha256)), owner: owner.dev };
+  const full = { ...m, sig: b64url(ed25519.sign(body(m), owner.devSeed)) };
+  if (!checkManifest(full)) throw new PvlinkError("bad_manifest", "the description does not make a valid manifest (chunk size 1 KB - 1 MB, one hash a chunk)");
+  return full;
+}
+
 /** The manifest is whole and signed by the device it names as owner (check `owner` against whom you trust). */
 export function checkManifest(m: unknown): m is FileManifest {
   const x = m as FileManifest;
@@ -49,7 +60,11 @@ export function checkManifest(m: unknown): m is FileManifest {
 
 /** Serves chunks of shared files and fetches files from several peers. */
 export class SwarmFiles {
-  private shared = new Map<string, { m: FileManifest; path: string; have: Set<number> | null }>();
+  private shared = new Map<string, { m: FileManifest; path: string; have: Set<number> | null; fh?: Promise<FileHandle> }>();
+  /** 4.0.1: chunk reads at once (more wait their turn: a peer cannot ask for gigabytes of memory or handles) */
+  private reading = 0; private queue: Array<() => void> = [];
+  private async slot() { if (this.reading >= 16) await new Promise<void>((r) => this.queue.push(r)); this.reading++; }
+  private release() { this.reading--; this.queue.shift()?.(); }
   private waits = new Map<string, (d: Uint8Array | null) => void>();
   private nextId = 1;
   constructor(private conn: (dev: string) => Conn | undefined) {}
@@ -59,7 +74,7 @@ export class SwarmFiles {
     if (!checkManifest(m)) throw new PvlinkError("bad_manifest");
     this.shared.set(m.sha256, { m, path, have: have ? new Set(have) : null });
   }
-  unshare(sha256: string) { this.shared.delete(sha256); }
+  unshare(sha256: string) { const s = this.shared.get(sha256); this.shared.delete(sha256); void s?.fh?.then((h) => h.close()).catch(() => {}); }
 
   /** A cget, cnone or binary chunk from a peer: true when it was one. */
   handle(c: Conn, m: Msg): boolean {
@@ -73,14 +88,16 @@ export class SwarmFiles {
     const id = Number(x.id), s = typeof x.f === "string" ? this.shared.get(x.f) : undefined, i = Number(x.i);
     const none = () => c.send({ t: "cnone", id } as unknown as Msg);
     if (!isU32(x.id) || !s || !Number.isSafeInteger(i) || i < 0 || i >= s.m.chunks.length || (s.have && !s.have.has(i))) return none();
-    let fh: FileHandle | null = null;
+    await this.slot();
     try {
-      fh = await open(s.path, "r");
+      // one handle per shared file, opened on the first request and kept while it is shared
+      s.fh ??= open(s.path, "r");
+      const fh = await s.fh;
       const n = Math.min(s.m.chunk, s.m.size - i * s.m.chunk), buf = Buffer.allocUnsafe(n);
       const { bytesRead } = await fh.read(buf, 0, n, i * s.m.chunk);
       if (bytesRead !== n) return none();
       c.sendBinary(3, idHead(id), buf);
-    } catch { none(); } finally { await fh?.close().catch(() => {}); }
+    } catch { s.fh = undefined; none(); } finally { this.release(); }
   }
   private ask(c: Conn, f: string, i: number, timeoutMs: number): Promise<Uint8Array | null> {
     const id = this.nextId++ >>> 0, k = c.peer!.dev + "|" + id;
@@ -97,12 +114,17 @@ export class SwarmFiles {
    * Fetches a file from several peers at once: each peer has `window` chunks in flight (8); a chunk that does not match
    * the manifest drops that peer and goes to another; the file is written to `dest`.part and renamed once whole.
    */
-  async fetch(m: FileManifest, dest: string, peers: string[], o: { window?: number; timeoutMs?: number } = {}): Promise<SwarmFetchResult> {
+  async fetch(m: FileManifest, dest: string, peers: string[], o: { window?: number; timeoutMs?: number; /** 4.0.1: replace an existing file at dest */ overwrite?: boolean } = {}): Promise<SwarmFetchResult> {
     const t0 = Date.now(), from: Record<string, number> = {};
     const done = (ok: boolean, code?: string, bytes = 0): SwarmFetchResult => ({ ok, ...(code ? { code } : {}), bytes, from, ms: Date.now() - t0 });
     if (!checkManifest(m)) return done(false, "bad_manifest");
     const live = peers.filter((d) => this.conn(d)?.proto.includes("mf1"));
     if (!live.length && m.size > 0) return done(false, "no_peers");
+    // 4.0.1: as for files sent to this node - no link, nothing overwritten unless asked
+    const st = await lstat(dest).catch(() => null), pst = await lstat(dest + ".part").catch(() => null);
+    if (st && (st.isSymbolicLink() || !st.isFile())) return done(false, "bad_path");
+    if (st && !o.overwrite) return done(false, "exists");
+    if (pst && (pst.isSymbolicLink() || !pst.isFile())) return done(false, "bad_path");
     const part = dest + ".part", fh = await open(part, "w+");
     const queue = Array.from({ length: m.chunks.length }, (_, i) => i);
     // what each peer said it lacks (it is not asked for that chunk again), the peers dropped for a wrong chunk, and the

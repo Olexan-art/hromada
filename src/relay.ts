@@ -2,7 +2,9 @@
 // pipe: two clients that name the same room are joined byte for byte. It sees only what pvlink already encrypts (with a
 // private hello, not even who the two are); it keeps no state but the rooms waiting for their second client.
 //
-//   client -> relay:  64 hex characters (the room) + "\n", then the pvlink connection as usual
+//   client -> relay:  64 hex characters (the room) + "\n"
+//   relay -> both:    "OK\n" once the second client is there; then the pvlink connection as usual (4.0.1: a client
+//                     starts its handshake only after OK, so nothing waits in the relay and no handshake times out)
 import net from "node:net";
 import { createHash } from "node:crypto";
 import type { PeerNode } from "./node.js";
@@ -17,42 +19,40 @@ export function relayRoom(devA: string, devB: string, secret = ""): string {
   return createHash("sha256").update(`pvlink-relay\u0000${x}\u0000${y}\u0000${secret}`).digest("hex");
 }
 
-export interface RelayOptions { port?: number; host?: string; /** rooms waiting at once (1000) */ maxRooms?: number; /** how long a room waits for its second client (60 s) */ waitMs?: number }
+export interface RelayOptions { port?: number; host?: string; /** rooms waiting at once (1000) */ maxRooms?: number; /** clients at once (4000) */ maxClients?: number; /** how long a room waits for its second client (60 s) */ waitMs?: number }
 export interface Relay { port: number; rooms(): number; close(): Promise<void> }
 
 /** Starts a relay. It joins two clients per room; a third in a full room, a bad first line or a full relay is closed. */
 export async function startRelay(o: RelayOptions = {}): Promise<Relay> {
-  const waiting = new Map<string, { sock: net.Socket; early: Buffer[]; timer: ReturnType<typeof setTimeout> }>();
+  const waiting = new Map<string, { sock: net.Socket; timer: ReturnType<typeof setTimeout> }>();
   const live = new Set<net.Socket>();
   const server = net.createServer((sock) => {
+    if (live.size >= (o.maxClients ?? 4000)) return void sock.destroy();
     live.add(sock); sock.on("close", () => live.delete(sock)); sock.on("error", () => {});
     let head = Buffer.alloc(0);
     const t = setTimeout(() => sock.destroy(), 5000); // the room line comes at once or not at all
     const onData = (d: Buffer) => {
       head = Buffer.concat([head, d]);
       if (head.length < 65) return;
+      if (head.length > 65) return void sock.destroy(); // nothing may follow the room line before OK
       sock.off("data", onData); clearTimeout(t);
       const room = head.subarray(0, 64).toString("latin1"), rest = head.subarray(65);
       if (!/^[0-9a-f]{64}$/.test(room) || head[64] !== 0x0a) return void sock.destroy();
       const first = waiting.get(room);
       if (!first) {
         if (waiting.size >= (o.maxRooms ?? 1000)) return void sock.destroy();
-        const early: Buffer[] = rest.length ? [Buffer.from(rest)] : [];
-        const keep = (b: Buffer) => early.push(b);
-        sock.on("data", keep);
+        sock.pause(); // nothing is read (or held) until the pair is made
         const timer = setTimeout(() => { waiting.delete(room); sock.destroy(); }, o.waitMs ?? 60_000);
-        waiting.set(room, { sock, early, timer });
+        waiting.set(room, { sock, timer });
         sock.once("close", () => { if (waiting.get(room)?.sock === sock) { clearTimeout(timer); waiting.delete(room); } });
-        (sock as net.Socket & { keep?: typeof keep }).keep = keep;
         return;
       }
       // the second client: join the two, the first one's early bytes first
       waiting.delete(room); clearTimeout(first.timer);
       const a = first.sock, b = sock;
-      a.off("data", (a as net.Socket & { keep?: (b: Buffer) => void }).keep!);
-      for (const e of first.early) b.write(e);
-      if (rest.length) a.write(rest);
-      a.pipe(b); b.pipe(a);
+      void rest;
+      a.write("OK\n"); b.write("OK\n");
+      a.pipe(b); b.pipe(a); a.resume();
       a.on("close", () => b.destroy()); b.on("close", () => a.destroy());
     };
     sock.on("data", onData);
@@ -77,10 +77,24 @@ export function relayDial(node: PeerNode, host: string, port: number, room: stri
     s.once("error", () => { clearTimeout(t); resolve(null); });
     s.once("connect", () => {
       s.write(room + "\n");
+      // 4.0.1: the handshake starts once the relay says the other side is there
+      let got = Buffer.alloc(0);
+      const onOk = (d: Buffer) => {
+        got = Buffer.concat([got, d]);
+        if (got.length < 3) return;
+        s.off("data", onOk);
+        if (got.subarray(0, 3).toString("latin1") !== "OK\n") { clearTimeout(t); s.destroy(); return resolve(null); }
+        s.pause(); if (got.length > 3) s.unshift(got.subarray(3));
+        start();
+      };
+      s.on("data", onOk);
+    });
+    const start = () => {
       const c = node.adopt(s, false);
+      s.resume(); // paused to put back what came after OK; adopting does not resume an explicitly paused socket
       if (!c) { clearTimeout(t); return resolve(null); }
       const ready = c.onReady; c.onReady = (x) => { ready(x); clearTimeout(t); resolve(x.peer); };
       const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); clearTimeout(t); resolve(null); };
-    });
+    };
   });
 }

@@ -65,3 +65,41 @@ test("a binary stream: opened to a kind the peer accepts, bytes in order, ended;
   const x = A.n.openStream(B.d.dev, "gm-unknown"); x.on("end", () => { closed = true; });
   assert.ok(await until(() => closed), "a kind nobody accepts is closed by the peer");
 });
+
+test("streams opened by both sides at once never share an id: each side's data reaches its own stream", async (t) => {
+  const A = node("a"), B = node("b");
+  t.after(async () => { await A.n.stop(); await B.n.stop(); });
+  join2(A.n, B.n);
+  assert.ok(await until(() => A.n.peers().length === 1 && B.n.peers().length === 1));
+  const atA: string[] = [], atB: string[] = [];
+  A.n.onStream("gm-x", (_p, s) => s.on("data", (d: Buffer) => atA.push(d.toString())));
+  B.n.onStream("gm-x", (_p, s) => s.on("data", (d: Buffer) => atB.push(d.toString())));
+  const sa = A.n.openStream(B.d.dev, "gm-x"), sb = B.n.openStream(A.d.dev, "gm-x");
+  assert.notEqual(sa.id & 1, sb.id & 1, "one side odd, the other even");
+  sa.write(Buffer.from("from A")); sb.write(Buffer.from("from B"));
+  assert.ok(await until(() => atA.length === 1 && atB.length === 1));
+  assert.deepEqual([atA[0], atB[0]], ["from B", "from A"]);
+});
+
+test("4.1: broadcast to every subnet, a private beacon that is not the device id, private topics, bye, a manifest signed from a description", async (t) => {
+  const { broadcastAddresses, privateTopic, signManifest, swarmTopic } = await import("../src/index.js");
+  assert.ok(broadcastAddresses().includes("255.255.255.255"));
+  const d = testDevice("beacon"), n = new PeerNode({ self: () => d, issuers: [ISSUER_PUB], discoveryPort: 0, privateBeacon: true });
+  const token = (n as any).beaconOf(d.dev) as string;
+  assert.notEqual(token, d.dev); assert.equal(token.length, 22);
+  assert.notDeepEqual(privateTopic("app", "org-a"), privateTopic("app", "org-b"));
+  assert.notDeepEqual(privateTopic("app", "org-a"), swarmTopic("app"));
+  // bye: a pending call on the peer that stops ends at once
+  const A = node("a"), B = node("b");
+  B.n.serve("slow", () => true, () => new Promise((r) => setTimeout(r, 5000)));
+  t.after(async () => { await A.n.stop(); await B.n.stop(); });
+  join2(A.n, B.n);
+  assert.ok(await until(() => A.n.peers().length === 1 && B.n.peers().length === 1));
+  const call = A.n.call(B.d.dev, "slow"), t0 = Date.now();
+  await B.n.stop();
+  await assert.rejects(call, /gone/);
+  assert.ok(Date.now() - t0 < 1000);
+  const owner = testDevice("owner");
+  const m = signManifest({ name: "x.bin", size: 2048, chunk: 1024, sha256: "a".repeat(64), chunks: [{ sha256: "b".repeat(64) }, "c".repeat(64)] }, owner);
+  assert.ok(checkManifest(m));
+});

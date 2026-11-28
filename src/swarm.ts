@@ -14,6 +14,13 @@ import { utf8 } from "./util.js";
  * credential check, not by it. The app names its network (pvlink 2.0: there is no default).
  */
 export const swarmTopic = (name: string): Uint8Array => sha256(utf8(name));
+/**
+ * 4.1: a DHT topic only one organisation's members can compute: the name with a secret they share (an issuer's key, an
+ * org secret), optionally with the day so that the topic moves every day. On a public DHT, a topic is the list of the IP
+ * addresses of everyone in it; a private topic keeps that list to the members.
+ */
+export const privateTopic = (name: string, secret: string | Uint8Array, rotate: "day" | "never" = "never"): Uint8Array =>
+  sha256(utf8(name + "\u0000" + (typeof secret === "string" ? secret : Buffer.from(secret).toString("base64url")) + "\u0000" + (rotate === "day" ? Math.floor(Date.now() / 86_400_000) : "")));
 
 export interface SwarmOptions {
   /** Where `hyperswarm` is resolved from (the app's own modules when built in); default: next to this file. */

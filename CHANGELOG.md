@@ -3,6 +3,22 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 4.1.0 - 2026-11-28
+
+- Discovery: announcements also go to every real IPv4 subnet's broadcast address (with a VPN, Docker or WSL up, the limited
+  broadcast often leaves through a virtual adapter); `broadcastAddresses()`. `privateBeacon`: the announcement names a token
+  that changes every minute (HMAC of the device id and the minute, keyed by the issuers) instead of the device id.
+- `privateTopic(name, secret, "day" | "never")`: a DHT topic only an organisation's members can compute.
+- `bye` before a node stops: peers end in-flight work at once. After a sleep (a gap of more than two beats) a peer gets
+  five seconds to answer before the silence counts.
+- `signManifest(desc, owner)`: a manifest from a description at hand (recpack's archive manifest), no file read again.
+- From the second review (4.0.1): stream ids by side (the smaller device id opens odd ids) - before, both sides opened odd
+  ids and two streams opened at once crossed; at most 64 incoming streams a peer; one drain wait however many writes. The
+  relay answers both clients `OK\n` once paired and the client starts its handshake only then (a wait in a room longer
+  than the handshake's 10 s no longer ends it); the first client is paused, not buffered; at most 4000 clients. Chunks of
+  shared files: at most 16 reads at once and one handle per file; `fetchFile` refuses a link and an existing file unless
+  `overwrite`. `frameParts` keeps a socket's "behind" from any of its writes.
+
 ## 4.0.0 - 2026-11-28
 
 **Breaking (the API, not the wire):** `pvlink` exports the core - `PeerNode`, the relay, files, streams, call/serve,
