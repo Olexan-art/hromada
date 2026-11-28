@@ -22,8 +22,9 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
  *  rk1  - keys renewed during a long connection
  *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
+ *  hs2  - the keys from a Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256) bound to both hellos (3.5)
  */
-export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1"] as const;
+export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2"] as const;
 /** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */

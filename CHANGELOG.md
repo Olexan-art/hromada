@@ -3,6 +3,15 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.5.0 - 2026-11-28
+
+- `hs2`: between current peers the session keys come from Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`, `src/noise.ts`,
+  byte for byte against the cacophony test vector), with both hellos as the prologue (a hello altered by one byte breaks
+  it) and the X25519 forms of the device keys as the static keys (a credential used with another device's key cannot
+  pass). Older peers keep the proof and kdf2 keys; the frames after the handshake are unchanged.
+- Still open: the hello is in the clear. A private hello (Noise first, the credential encrypted) comes once the telemetry
+  shows no older peers.
+
 ## 3.4.0 - 2026-11-28
 
 - Layers: `lan.ts` (850 lines) split by responsibility - `proto` (constants, options, codes, timings), `checks` (every

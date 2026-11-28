@@ -1,0 +1,116 @@
+// pvlink: the Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256, noiseprotocol.org, revision 34), checked against the
+// cacophony test vectors (test/noise.test.ts). Pure JS over the audited @noble primitives; no state outside the object.
+//
+//   -> e
+//   <- e, ee, s, es
+//   -> s, se
+import { x25519 } from "@noble/curves/ed25519.js";
+import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { hmac } from "@noble/hashes/hmac.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { concat, utf8 } from "./util.js";
+
+export const NOISE_XX = "Noise_XX_25519_ChaChaPoly_SHA256";
+const DHLEN = 32, TAGLEN = 16;
+
+function hkdf2(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
+  const temp = hmac(sha256, ck, ikm), o1 = hmac(sha256, temp, new Uint8Array([1]));
+  return [o1, hmac(sha256, temp, concat(o1, new Uint8Array([2])))];
+}
+
+/** A Noise CipherState: ChaChaPoly with the IETF nonce (4 zero bytes, then the 64-bit counter, little-endian). */
+export class CipherState {
+  private n = 0n;
+  constructor(private k: Uint8Array | null = null) {}
+  get hasKey() { return this.k !== null; }
+  setKey(k: Uint8Array) { this.k = k; this.n = 0n; }
+  private nonce() { const b = new Uint8Array(12); new DataView(b.buffer).setBigUint64(4, this.n, true); return b; }
+  encrypt(ad: Uint8Array, pt: Uint8Array): Uint8Array {
+    if (!this.k) return pt;
+    const ct = chacha20poly1305(this.k, this.nonce(), ad).encrypt(pt); this.n++; return ct;
+  }
+  decrypt(ad: Uint8Array, ct: Uint8Array): Uint8Array {
+    if (!this.k) return ct;
+    const pt = chacha20poly1305(this.k, this.nonce(), ad).decrypt(ct); this.n++; return pt;
+  }
+}
+
+class Symmetric {
+  ck: Uint8Array; h: Uint8Array; cs = new CipherState();
+  constructor(name: string) { const b = utf8(name); this.h = b.length <= 32 ? concat(b, new Uint8Array(32 - b.length)) : sha256(b); this.ck = this.h; }
+  mixHash(d: Uint8Array) { this.h = sha256(concat(this.h, d)); }
+  mixKey(ikm: Uint8Array) { const [ck, k] = hkdf2(this.ck, ikm); this.ck = ck; this.cs.setKey(k); }
+  encryptAndHash(pt: Uint8Array) { const ct = this.cs.encrypt(this.h, pt); this.mixHash(ct); return ct; }
+  decryptAndHash(ct: Uint8Array) { const pt = this.cs.decrypt(this.h, ct); this.mixHash(ct); return pt; }
+  split(): [Uint8Array, Uint8Array] { return hkdf2(this.ck, new Uint8Array(0)); }
+}
+
+/** The keys a finished handshake gives: what this side sends with and receives with, the remote static key, the hash. */
+export interface NoiseDone { send: Uint8Array; recv: Uint8Array; remoteStatic: Uint8Array; hash: Uint8Array }
+
+/**
+ * One side of a Noise XX handshake. `write` and `read` take turns (the initiator writes first); after the third message
+ * `done` holds the keys. Any failure throws (a tag that does not verify, a short message): the caller ends the connection.
+ */
+export class NoiseXX {
+  private ss = new Symmetric(NOISE_XX);
+  private e: Uint8Array; private ePub: Uint8Array;
+  private sPub: Uint8Array;
+  private re: Uint8Array | null = null;
+  private rs: Uint8Array | null = null;
+  private step = 0;
+  done: NoiseDone | null = null;
+  constructor(readonly initiator: boolean, private s: Uint8Array, prologue: Uint8Array, e?: Uint8Array) {
+    this.sPub = x25519.getPublicKey(s);
+    this.e = e ?? x25519.utils.randomSecretKey(); this.ePub = x25519.getPublicKey(this.e);
+    this.ss.mixHash(prologue);
+  }
+  private dh(priv: Uint8Array, pub: Uint8Array) { return x25519.getSharedSecret(priv, pub); }
+  /** Is it this side's turn to write? */
+  get writes() { return this.done === null && (this.step % 2 === 0) === this.initiator; }
+
+  write(payload: Uint8Array = new Uint8Array(0)): Uint8Array {
+    if (!this.writes) throw new Error("noise: not this side's turn");
+    const ss = this.ss;
+    let out: Uint8Array;
+    if (this.step === 0) { ss.mixHash(this.ePub); out = concat(this.ePub, ss.encryptAndHash(payload)); }
+    else if (this.step === 1) {
+      ss.mixHash(this.ePub); ss.mixKey(this.dh(this.e, this.re!));
+      const s = ss.encryptAndHash(this.sPub); ss.mixKey(this.dh(this.s, this.re!));
+      out = concat(this.ePub, s, ss.encryptAndHash(payload));
+    } else {
+      const s = ss.encryptAndHash(this.sPub); ss.mixKey(this.dh(this.s, this.re!));
+      out = concat(s, ss.encryptAndHash(payload));
+    }
+    this.next();
+    return out;
+  }
+
+  read(msg: Uint8Array): Uint8Array {
+    if (this.writes || this.done) throw new Error("noise: not this side's turn to read");
+    const ss = this.ss;
+    let payload: Uint8Array;
+    if (this.step === 0) {
+      if (msg.length < DHLEN) throw new Error("noise: short message");
+      this.re = msg.slice(0, DHLEN); ss.mixHash(this.re); payload = ss.decryptAndHash(msg.subarray(DHLEN));
+    } else if (this.step === 1) {
+      if (msg.length < DHLEN + DHLEN + TAGLEN + TAGLEN) throw new Error("noise: short message");
+      this.re = msg.slice(0, DHLEN); ss.mixHash(this.re); ss.mixKey(this.dh(this.e, this.re));
+      this.rs = ss.decryptAndHash(msg.subarray(DHLEN, DHLEN * 2 + TAGLEN)); ss.mixKey(this.dh(this.e, this.rs));
+      payload = ss.decryptAndHash(msg.subarray(DHLEN * 2 + TAGLEN));
+    } else {
+      if (msg.length < DHLEN + TAGLEN + TAGLEN) throw new Error("noise: short message");
+      this.rs = ss.decryptAndHash(msg.subarray(0, DHLEN + TAGLEN)); ss.mixKey(this.dh(this.e, this.rs));
+      payload = ss.decryptAndHash(msg.subarray(DHLEN + TAGLEN));
+    }
+    this.next();
+    return payload;
+  }
+
+  private next() {
+    this.step++;
+    if (this.step < 3) return;
+    const [c1, c2] = this.ss.split();
+    this.done = { send: this.initiator ? c1 : c2, recv: this.initiator ? c2 : c1, remoteStatic: this.rs!, hash: this.ss.h };
+  }
+}

@@ -30,7 +30,18 @@ Each side sends, in the clear, a **hello** frame (JSON):
   "x": [<additions this side speaks>] }
 ```
 
-The receiver checks the credential (section 4), refuses its own device (`self`), and answers with a **proof** frame:
+The receiver checks the credential (section 4) and refuses its own device (`self`). What follows depends on `hs2`.
+
+**hs2 (3.5, both hellos list it): Noise XX.** The two sides run `Noise_XX_25519_ChaChaPoly_SHA256` (noiseprotocol.org,
+checked against the cacophony test vector). The side whose `ch` sorts first (bytewise) is the initiator. The prologue is
+`"pv-lan/1 hs2" || initiator's hello frame || responder's hello frame`, byte for byte as sent, so a hello changed on the
+way - a list cut, a byte added - breaks the handshake. Each side's Noise static key is the X25519 form of its device's
+Ed25519 key; at the end each checks that the peer's static key is the X25519 form of the `dev` in the peer's credential
+(`bad_proof` otherwise). The three Noise messages are frames of their own (empty payloads). The session keys are Noise's
+split: the initiator sends with the first key, the responder with the second; they drive the XChaCha20-Poly1305 frames
+below (24-byte nonces, counters from 0), exactly as the older keys do.
+
+**Without hs2 (older peers):** each side answers with a **proof** frame:
 
 ```
 { "sig": b64url( Ed25519_sign(devKey, SHA-256("pv-lan/1 proof" || myEph || peerEph || peerCh)) ) }
@@ -114,6 +125,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | bin1 | 3.0 | blocks as binary frames |
 | rk1 | 3.0 | rekey during a connection |
 | file1 | 3.1 | file transfer |
+| hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
 (`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.
@@ -133,7 +145,8 @@ path, and answers `fileDone`. A part that does not match is removed.
 
 ## 10. Known limits (to be addressed)
 
-- The hello is in the clear: a passive observer on the path sees both devices' credentials (owner, device, name).
-  Planned: Noise XX as `hs2`, the credential sent under the handshake's keys.
+- The hello is in the clear, hs2 included: a passive observer on the path sees both devices' credentials (owner, device,
+  name). Planned: a private hello for when every peer speaks hs2 - Noise first, the credential as the encrypted payload of
+  Noise messages 2 and 3 - enabled with `requireProto: ["hs2"]` once the telemetry shows no older peers.
 - The LAN announcement carries the device id in the clear. Planned: a rotating token.
 - No credential revocation; expiry is checked once, at connection time.

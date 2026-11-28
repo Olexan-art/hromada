@@ -5,6 +5,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { b64url, concat, fromB64url, fromUtf8, utf8 } from "./util.js";
+import { NoiseXX } from "./noise.js";
 import { checkMsg, isObj, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
 import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LanTask, type PeerInfo, type Timings } from "./proto.js";
@@ -93,7 +94,8 @@ export class Conn {
     sock.on("error", () => this.end("closed")); // the error names the address: it is not passed on
     sock.on("drain", () => { this.blocked = false; const w = this.waiters.splice(0); for (const f of w) f(); });
     // x: what this side adds; an older peer ignores the field and both sides fall back to the version it knows
-    this.frame(utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] })));
+    this.myHello = utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] }));
+    this.frame(this.myHello);
   }
 
   /** 3.2: what went through this connection (the node adds them up in stats()). */
@@ -175,7 +177,7 @@ export class Conn {
 
   private handle(f: Uint8Array) {
     if (!this.peerHello) return this.hello(f);
-    if (!this.proved) return this.proof(f);
+    if (!this.proved) return this.noise ? this.noiseStep(f) : this.proof(f);
     let pt: Uint8Array, m: Msg;
     try { pt = xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
@@ -248,9 +250,39 @@ export class Conn {
     this.peerX = xList(h.x);
     if (r.peer.dev === devOf(this.me)) return this.end("self");
     this.peerHello = { eph, ch, devPub: r.devPub, peer: r.peer };
+    // hs2 (both said it): the keys come from a Noise XX handshake whose prologue is both hellos, byte for byte - a hello
+    // altered on the way breaks it - with the device keys as the static keys (X25519 forms of the credentials' Ed25519
+    // keys); the side whose challenge sorts first starts. The proof and kdf2 below are the older peers' way.
+    if (this.peerX.includes("hs2") && this.mine.includes("hs2")) {
+      const order = Buffer.compare(Buffer.from(this.ch), Buffer.from(ch));
+      if (order === 0) return this.end("bad_hello");
+      const initiator = order < 0, theirs = f.slice();
+      const prologue = concat(utf8(TAG + " hs2"), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
+      this.noise = new NoiseXX(initiator, ed25519.utils.toMontgomerySecret(this.me.devSeed), prologue);
+      if (initiator) this.frame(this.noise.write());
+      return;
+    }
     // proof of the device key: a signature over both sides' fresh keys and the other side's challenge
     const proof = ed25519.sign(sha256(concat(utf8(TAG + " proof"), this.ephPub, eph, ch)), this.me.devSeed);
     this.frame(utf8(JSON.stringify({ sig: b64url(proof) })));
+  }
+
+  private noise: NoiseXX | null = null;
+  private myHello: Uint8Array = new Uint8Array(0);
+  /** hs2: one Noise message in, the answer out; at the end, the peer's static key must be its credential's device key. */
+  private noiseStep(f: Uint8Array) {
+    const n = this.noise!;
+    try {
+      n.read(f);
+      if (n.writes) this.frame(n.write());
+    } catch { return this.end("bad_proof"); }
+    if (!n.done) return;
+    const expected = ed25519.utils.toMontgomery(this.peerHello!.devPub);
+    if (Buffer.compare(Buffer.from(n.done.remoteStatic), Buffer.from(expected)) !== 0) return this.end("bad_proof");
+    this.sendKey = n.done.send; this.recvKey = n.done.recv;
+    this.noise = null;
+    this.proved = true;
+    this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])], x: [...this.mine] });
   }
 
   private proof(f: Uint8Array) {
