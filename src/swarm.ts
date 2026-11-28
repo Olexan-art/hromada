@@ -1,12 +1,12 @@
 // Stage 2 of docs/PLAN-P2P.md (owner, 2026-11-27: "the global web matters most, ideally with no server at all"):
 // computers anywhere find each other on the public Hyperswarm DHT and connect through their home routers (UDP hole
-// punching). There is no server of ours on the way. Each connection is handed to the same LanNode as a local one, so
+// punching). There is no server of ours on the way. Each connection is handed to the same node as a local one, so
 // the credential check, the encryption and the work over it are the same.
 //
 // Addresses: Hyperswarm knows a peer's address to reach it; this module never reads it, logs it or passes it on.
 import { createRequire } from "node:module";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { PvlinkError, type LanNode, type Wire } from "./lan.js";
+import { PvlinkError, type PeerNode, type Wire } from "./lan.js";
 import { utf8 } from "./util.js";
 
 /**
@@ -32,7 +32,7 @@ export class SwarmLink {
   met = 0;
   error = "";
 
-  constructor(private node: LanNode, private o: SwarmOptions = {}) {}
+  constructor(private node: PeerNode, private o: SwarmOptions = {}) {}
 
   async start(): Promise<void> {
     const req = createRequire(this.o.modulesFrom ?? import.meta.url);

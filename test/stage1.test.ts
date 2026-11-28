@@ -1,7 +1,7 @@
 // 3.2: timings per node, statistics without addresses, the in-memory wire pair of pvlink/testing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LanNode } from "../src/index.js";
+import { LanNode } from "../src/crawl.js";
 import { ISSUER_PUB, memoryPair, testDevice } from "../src/testing.js";
 
 const until = async (f: () => boolean, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 5)); return f(); };

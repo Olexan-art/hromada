@@ -25,6 +25,11 @@ export const CORE_CHECKS: Record<string, Check> = {
   // 3.9: a call and its answer (rpc1)
   rpc: (m) => isU32(m.id) && typeof m.m === "string" && /^[a-z][a-z0-9-]{1,40}$/.test(m.m as string),
   rpcr: (m) => isU32(m.id) && typeof m.ok === "boolean" && optStr(m.code, 64),
+  // 4.0: chunks of a shared file (mf1) and streams (st1)
+  cget: (m) => isU32(m.id) && typeof m.f === "string" && /^[0-9a-f]{64}$/.test(m.f as string) && isId(m.i),
+  cnone: (m) => isU32(m.id),
+  sopen: (m) => isU32(m.id) && typeof m.s === "string" && /^[a-z][a-z0-9-]{1,40}$/.test(m.s as string),
+  sclose: (m) => isU32(m.id),
 };
 /** A message's verdict against a table of checks: "ok", "unknown" (ignored) or "bad" (the connection ends). */
 export function verdictOf(m: unknown, table: Record<string, Check>): "ok" | "unknown" | "bad" {

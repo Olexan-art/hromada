@@ -25,13 +25,15 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
  *  aead2 - frames sealed with AES-256-GCM from node:crypto (12-byte nonce from the counter), many times faster than the JS
  *          XChaCha (3.7.1; 3.7.0 used ChaCha20-Poly1305, which Electron's BoringSSL does not have)
+ *  mf1  - a file fetched from several peers at once, checked chunk by chunk against a signed manifest (4.0)
+ *  st1  - binary streams between two peers (4.0)
  *  rpc1 - call / serve: a request and its answer, with a timeout and cancelling (3.9)
  *  ph1  - this side answers a private hello (3.6); counted in stats() to know when privateHello can be turned on
  *  hs2  - the keys from a Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256) bound to both hellos (3.5)
  */
 /** 3.7.1: aead2 is said only where AES-256-GCM really works here (it does in Node and in Electron's BoringSSL). */
 export const AEAD2 = (() => { try { const k = Buffer.alloc(32), n = Buffer.alloc(12), c = createCipheriv("aes-256-gcm", k, n); c.update(Buffer.from([1])); c.final(); c.getAuthTag(); return true; } catch { return false; } })();
-export const PROTO_CAPS: readonly string[] = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "rpc1", ...(AEAD2 ? ["aead2"] : [])];
+export const PROTO_CAPS: readonly string[] = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "rpc1", "mf1", "st1", ...(AEAD2 ? ["aead2"] : [])];
 /** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */

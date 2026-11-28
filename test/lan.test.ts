@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { LanNode, type LanTask, type PeerInfo } from "../src/lan.js";
+import type { LanTask, PeerInfo } from "../src/lan.js";
+import { LanNode } from "../src/crawl.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "./issuer.js";
 

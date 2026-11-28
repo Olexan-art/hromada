@@ -1,6 +1,6 @@
 # pvlink wire protocol
 
-Version of this document: the protocol as pvlink 3.8 speaks it. The wire protocol is `pv-lan/1`; the additions of
+Version of this document: the protocol as pvlink 4.0 speaks it. The wire protocol is `pv-lan/1`; the additions of
 3.0 and 3.1 are negotiated on top of it (below). Package versions and protocol versions are different numbers.
 
 ## 1. Transports and discovery
@@ -149,6 +149,8 @@ A task is identified by the peer and its id together; a second task with an acti
 | file1 | 3.1 | file transfer |
 | hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
 | ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
+| mf1 | 4.0 | `cget` {id, f, i}, binary type 3 (0x01, 3, id u32, chunk) or `cnone` {id}: chunks of a file a signed manifest describes |
+| st1 | 4.0 | `sopen` {id, s}, binary type 4 (0x01, 4, id u32, data), `sclose` {id}: streams |
 | rpc1 | 3.9 | `rpc` {id, m, b} and `rpcr` {id, ok, b?, code?}: a call and its answer |
 | aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 

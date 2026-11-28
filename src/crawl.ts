@@ -27,6 +27,10 @@ export const checkMsg = (m: unknown) => verdictOf(m, MSG_CHECKS);
 interface Running { conn: Conn; onPage: (rec: unknown) => void; resolve: (e: TaskEnd) => void; n: number }
 type In<T> = T & Record<string, unknown>;
 
+export type { CrawlCopy } from "./conn.js";
+export type { LanOptions, LanTask, PeerInfo, TaskEnd, Block, BlockCodec, LanSelf } from "./proto.js";
+
+/** The core node with GLLmolfar's crawl layer: the node GLLmolfar runs (pvlink/crawl). */
 export class LanNode extends PeerNode {
   private running = new Map<string, Running>();
   private serving = new Map<string, AbortController>();

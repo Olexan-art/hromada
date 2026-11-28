@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { LanNode, relayDial, relayRoom, startRelay } from "../src/index.js";
+import { relayDial, relayRoom, startRelay } from "../src/index.js";
+import { LanNode } from "../src/crawl.js";
 import { ISSUER_PUB, testDevice } from "../src/testing.js";
 
 test("two nodes join through a relay room, talk, and the relay never sees a credential (private hello)", async (t) => {

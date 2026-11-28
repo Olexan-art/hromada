@@ -137,7 +137,9 @@ export class FileService {
     try { await r.fh?.truncate(r.contig); await this.writeNote(r); } catch { /* the next offer starts from the note */ }
     await r.fh?.close().catch(() => {});
   }
-  private waitFile(key: string, ms: number): Promise<FileWaitMsg | null> {
+  /** 4.0: a wait on a connection that has already ended is answered at once (it waited for its whole timeout). */
+  private waitFile(key: string, ms: number, c?: Conn): Promise<FileWaitMsg | null> {
+    if (c && !c.open) return Promise.resolve(null);
     return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
   }
   /**
@@ -159,7 +161,7 @@ export class FileService {
       if (!sha) { const h = createHash("sha256"), buf = Buffer.allocUnsafe(chunk); for (let at = 0; ;) { const { bytesRead } = await fh.read(buf, 0, chunk, at); if (!bytesRead) break; h.update(buf.subarray(0, bytesRead)); at += bytesRead; } sha = h.digest("hex"); }
       const id = this.nextFileId++ >>> 0;
       const meta: FileMeta = { id, name: o.name ?? src.split(/[\\/]/).pop()!, mime: o.mime ?? "application/octet-stream", size, sha256: sha, chunk };
-      const reply = this.waitFile(dev + "|fileReply|" + id, timeout);
+      const reply = this.waitFile(dev + "|fileReply|" + id, timeout, c);
       c.send({ t: "fileOffer", f: meta });
       const r = await reply;
       if (!r) return done(false, "timeout");
@@ -172,7 +174,7 @@ export class FileService {
         const data = Buffer.allocUnsafe(Math.min(chunk, size - i * chunk)); // filled by the read below
         const { bytesRead } = await fh.read(data, 0, data.length, i * chunk);
         if (bytesRead !== data.length) { fail(); return; } // the file changed under us
-        const ack = this.waitFile(dev + "|ack|" + id + "|" + i, timeout);
+        const ack = this.waitFile(dev + "|ack|" + id + "|" + i, timeout, c);
         c.sendFileChunk(id, i, data);
         if (!(await ack)) { fail(); return; }
         sent += data.length;
@@ -180,7 +182,7 @@ export class FileService {
       };
       await Promise.all(Array.from({ length: Math.min(win, Math.max(0, total - from)) }, async () => { while (!failed && next < total && c.open) await one(next++); }));
       if (failed || !c.open) return done(false, c.open ? "timeout" : "gone", sent, from * chunk);
-      const fin = this.waitFile(dev + "|fileDone|" + id, timeout);
+      const fin = this.waitFile(dev + "|fileDone|" + id, timeout, c);
       c.send({ t: "fileEnd", id });
       const d = await fin;
       return done(!!d?.ok, d ? (d.ok ? undefined : "checksum") : c.open ? "timeout" : "gone", sent, from * chunk);

@@ -59,6 +59,15 @@ export class Conn {
   private blocked = false;
   onBlock: (c: Conn, crawlId: number, batch: number, b: Block) => void = () => {};
   onFileChunk: (c: Conn, id: number, index: number, data: Uint8Array) => void = () => {};
+  /** 4.0: binary frames of type 3 and up (chunks of a shared file, stream data), for the node's services. */
+  onBinary: (c: Conn, type: number, pt: Uint8Array) => void = () => {};
+  /** 4.0: a binary frame of a service: 0x01 | type | head | data. */
+  sendBinary(type: number, head: Uint8Array, data: Uint8Array) {
+    if (!this.sendKey || this.ended) return;
+    this.rekeyIfDue();
+    const h = new Uint8Array(2 + head.length); h[0] = 0x01; h[1] = type; h.set(head, 2);
+    this.sealParts([h, data]);
+  }
   /**
    * A file chunk as a binary frame: 0x01 | type 2 | transfer id u32 | chunk index u32 | data (only to a file1 peer).
    * 3.1.1: chunks wait in a queue and are sealed at most 8 ms of work per turn of the event loop (a 1 MB chunk takes
@@ -169,6 +178,7 @@ export class Conn {
   }
   private sentUnderKey = 0;
   /** pvlink 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
+  get isBlocked() { return this.blocked; }
   drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
   private nonce(n: bigint): Uint8Array { const b = new Uint8Array(24); new DataView(b.buffer).setBigUint64(16, n); return b; }
 
@@ -284,6 +294,7 @@ export class Conn {
         const w = new DataView(pt.buffer, pt.byteOffset, 10);
         return this.onFileChunk(this, w.getUint32(2), w.getUint32(6), pt.subarray(10));
       }
+      if (pt[1] >= 3) return this.onBinary(this, pt[1], pt);
       if (pt[1] !== 1) return;
       // bin1: only a peer that said it sends binary frames may
       if (!this.proto.includes("bin1") || pt.length < 11) return this.end("bad_frame");
@@ -457,6 +468,7 @@ export class Conn {
   end(code: LanCode) {
     if (this.ended) return;
     this.ended = true;
+    for (const w of this.waiters.splice(0)) w(); // 4.0: whoever waited for the socket to drain is not left waiting
     clearTimeout(this.hsTimer);
     if (this.beat) clearInterval(this.beat);
     this.sock.destroy();

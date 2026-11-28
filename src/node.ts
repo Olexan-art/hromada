@@ -10,6 +10,8 @@ import { CORE_CHECKS, isObj, safely } from "./checks.js";
 import { devOf } from "./cred.js";
 import { Conn, type Msg, type Wire } from "./conn.js";
 import { FileService } from "./files.js";
+import { SwarmFiles, type FileManifest, type SwarmFetchResult } from "./swarmfile.js";
+import { type PvStream, Streams } from "./stream.js";
 import { PvlinkError, LAN_DISCOVERY_PORT, LAN_PROTO, PROTO_CAPS, timingsOf, type Block, type FileResult, type LanCode, type LanOptions, type LanStats, type PeerInfo } from "./proto.js";
 
 type Handler = { check: (m: Record<string, unknown>) => boolean; on: (peer: PeerInfo, m: Record<string, unknown>, c: Conn) => void; layer: boolean };
@@ -33,6 +35,17 @@ export class PeerNode {
   private files: FileService;
   private handlers = new Map<string, Handler>();
 
+  private swarm = new SwarmFiles((dev) => this.connOf(dev));
+  private streams = new Streams((dev) => this.connOf(dev));
+  /** 4.0 (mf1): serves a file's chunks to peers that ask (all, or only `have` of a partial file). */
+  share(m: FileManifest, path: string, have?: Iterable<number>) { this.swarm.share(m, path, have); }
+  unshare(sha256: string) { this.swarm.unshare(sha256); }
+  /** 4.0 (mf1): one file from several connected peers at once, every chunk checked against the signed manifest. */
+  fetchFile(m: FileManifest, dest: string, peers: string[], o?: { window?: number; timeoutMs?: number }): Promise<SwarmFetchResult> { return this.swarm.fetch(m, dest, peers, o); }
+  /** 4.0 (st1): a binary stream to a connected peer, of a kind its `onStream` accepts. */
+  openStream(dev: string, kind: string): PvStream { return this.streams.open(dev, kind); }
+  /** 4.0 (st1): accepts streams of a kind; the handler gets each one as it opens. */
+  onStream(kind: string, handler: (peer: PeerInfo, s: PvStream) => void) { this.streams.accept(kind, handler); }
   constructor(protected o: LanOptions) {
     this.files = new FileService(o, (dev) => this.byDev.get(dev));
     this.now = o.now ?? Date.now;
@@ -147,6 +160,12 @@ export class PeerNode {
     c.onMsg = (x, m) => this.msg(x, m);
     c.onBlock = (x, crawlId, batch, b) => this.blockFrame(x, crawlId, batch, b);
     c.onFileChunk = (x, id, i, data) => this.files.chunk(x, id, i, data);
+    c.onBinary = (x, type, pt) => {
+      if (pt.length < 6) return;
+      const id = new DataView(pt.buffer, pt.byteOffset, 6).getUint32(2);
+      if (type === 3 && x.proto.includes("mf1")) this.swarm.data(x, id, pt.subarray(6));
+      else if (type === 4 && x.proto.includes("st1")) this.streams.data(x, id, pt.subarray(6));
+    };
     c.onEnd = (x, code) => {
       release();
       this.conns.delete(x);
@@ -155,6 +174,7 @@ export class PeerNode {
       if (x.peer && this.byDev.get(x.peer.dev) === x) { this.byDev.delete(x.peer.dev); safely(() => this.o.onPeers?.(this.peers()), undefined); }
       const gone = !!x.peer && !this.byDev.has(x.peer.dev);
       this.files.connEnded(x, gone);
+      this.swarm.connEnded(x); this.streams.connEnded(x);
       if (gone && x.peer) { const pre = x.peer.dev + "|"; for (const [k, w] of this.calls) if (k.startsWith(pre)) { this.calls.delete(k); w(null); } }
       if (gone && x.peer) this.redialLater(x.peer.dev);
       this.connEnded(x, gone);
@@ -174,6 +194,7 @@ export class PeerNode {
     const own = this.handlers.get(m.t);
     if (own) { const peer = c.peer!; safely(() => own.on(peer, m as unknown as Record<string, unknown>, c), undefined); return; }
     if (m.t.startsWith("file")) { this.files.handle(c, m); return; }
+    if (this.swarm.handle(c, m) || this.streams.handle(c, m)) return;
     if ((m.t as string) === "rpc") { void this.answer(c, m as unknown as { id: number; m: string; b?: unknown }); return; }
     if ((m.t as string) === "rpcr") { const r = m as unknown as { id: number; ok: boolean; b?: unknown; code?: string }, k = c.peer!.dev + "|" + r.id, w = this.calls.get(k); if (w) { this.calls.delete(k); w(r); } }
   }

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { LanNode } from "../src/lan.js";
+import { LanNode } from "../src/crawl.js";
 import { SwarmLink } from "../src/swarm.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "./issuer.js";

@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { checkMsg, LanNode, type LanOptions } from "../src/index.js";
+import type { LanOptions } from "../src/index.js";
+import { checkMsg, LanNode } from "../src/crawl.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "./issuer.js";
 

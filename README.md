@@ -12,16 +12,19 @@ npm ci && npm run build && npm test
 ```
 
 ```ts
-import { LanNode } from "pvlink";
+import { PeerNode } from "pvlink";
 import { ISSUER_PUB, testDevice } from "pvlink/testing"; // a throwaway issuer, for trying it out
 const me = testDevice("me");
-const node = new LanNode({ self: () => me, issuers: [ISSUER_PUB], onPages: async (peer, crawlId, recs) => true });
+const node = new PeerNode({ self: () => me, issuers: [ISSUER_PUB] });
+node.serve("echo", () => true, (_peer, body) => body); // other nodes can now call(dev, "echo", ...)
 await node.start(); // announces itself on the local network and connects to the nodes it hears
 ```
 
 | Import | What |
 |---|---|
-| `pvlink` | `PeerNode` (the core), `LanNode` (the core with GLLmolfar's crawl layer), credentials, `swarmTopic`, `SwarmLink` |
+| `pvlink` | `PeerNode` (the core): messages, `call`/`serve`, files, `fetchFile` from several peers, streams; credentials, `swarmTopic`, `SwarmLink` |
+| `pvlink/crawl` | `LanNode`: the core with GLLmolfar's crawl layer (tasks, pages, a crawl's standby copy) |
+| `pvlink/relay` | `startRelay`, `relayDial`, `relayRoom` |
 | `pvlink/hyperswarm` | `SwarmLink`, `swarmTopic` (needs `hyperswarm`) |
 | `pvlink/testing` | `ISSUER_PUB`, `issue`, `testDevice`, `memoryPair` |
 

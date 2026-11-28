@@ -3,6 +3,24 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 4.0.0 - 2026-11-28
+
+**Breaking (the API, not the wire):** `pvlink` exports the core - `PeerNode`, the relay, files, streams, call/serve,
+credentials, `swarmTopic`/`SwarmLink`. `LanNode` (GLLmolfar's crawl layer: tasks, pages, keep) moved to
+`pvlink/crawl` with `MSG_CHECKS`, `CRAWL_CHECKS` and `checkMsg`. `SwarmLink` takes any `PeerNode`. Every older peer
+still connects (tested against 2.0, 3.0, 3.1.0, 3.1.1, 3.4.0, 3.9.0).
+
+- `mf1`: one file from several peers at once. `makeManifest(path, owner)` signs, with the owner's device key, the file's
+  size, chunk size and the SHA-256 of every chunk and of the whole; `checkManifest`; `share(manifest, path, have?)` serves
+  chunks (all, or those a partial copy has); `fetchFile(manifest, dest, peers, { window })` asks different peers for
+  different chunks, checks each against the manifest as it arrives, remembers which chunks a peer lacks, drops a peer that
+  sent a wrong one, writes `.part` and renames it once the whole file matches. Tested with three peers: a full copy, a
+  partial one and one whose chunks were altered.
+- `st1`: binary streams - `onStream(kind, handler)`, `openStream(dev, kind)` gives a `PvStream` (`write` with backpressure,
+  `end`, events `data` and `end`); data as binary frames under the connection's encryption.
+- A file wait on a connection that has already ended is answered at once (a race left it waiting 30 s); whoever waited
+  for a socket to drain is released when the connection ends.
+
 ## 3.9.0 - 2026-11-28
 
 - `pvlink/relay`: `startRelay()` joins two clients that name the same room, byte for byte, for networks where holepunching

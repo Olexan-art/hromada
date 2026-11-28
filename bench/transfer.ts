@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { brotliCompressSync } from "node:zlib";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { LanNode, type Block } from "../src/index.js";
+import { LanNode, type Block } from "../src/crawl.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "../test/issuer.js";
 

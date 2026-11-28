@@ -9,11 +9,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomBytes } from "node:crypto";
-import { LanNode } from "../src/index.js";
+import { LanNode } from "../src/crawl.js";
 import { ISSUER_PUB, testDevice } from "../src/testing.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const TAGS = ["v2.0.0", "v3.0.0", "v3.1.0", "v3.1.1", "v3.4.0"];
+const TAGS = ["v2.0.0", "v3.0.0", "v3.1.0", "v3.1.1", "v3.4.0", "v3.9.0"];
 function checkout(tag: string): string | null {
   try {
     const files = execFileSync("git", ["-C", root, "ls-tree", "--name-only", tag, "src/"], { encoding: "utf8" }).split("\n").filter((f) => f.endsWith(".ts"));

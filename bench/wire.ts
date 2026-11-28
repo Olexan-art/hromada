@@ -4,7 +4,7 @@
 import { fork } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { LanNode, type Block } from "../src/index.js";
+import { LanNode, type Block } from "../src/crawl.js";
 import { ISSUER_PUB, testDevice } from "../src/testing.js";
 
 const [role, ...rest] = process.argv.slice(2);

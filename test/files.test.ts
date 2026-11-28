@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { LanNode, safeName, type FileMeta, type LanOptions } from "../src/index.js";
+import { safeName, type FileMeta, type LanOptions } from "../src/index.js";
+import { LanNode } from "../src/crawl.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "./issuer.js";
 
