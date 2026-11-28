@@ -6,7 +6,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { b64url, concat, fromB64url, fromUtf8, utf8 } from "./util.js";
 import { createCipheriv, createDecipheriv } from "node:crypto";
-import { NoiseXX } from "./noise.js";
+import { NoiseXX, pskTag } from "./noise.js";
 import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
 import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LinkType, type PeerInfo, type Timings } from "./proto.js";
@@ -40,7 +40,11 @@ export interface ConnExtras {
   custom?: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
   maxFrame?: number; msgsPerSec?: number; burst?: number; privateHello?: boolean;
   isRevoked?: (peer: PeerInfo) => boolean;
+  /** 5.1 (hs3): the pre-shared key this side uses, how a responder finds the one a peer uses, and whether one is required. */
+  psk?: ConnPsk;
 }
+/** 5.1 (hs3): see LanOptions.psk. */
+export interface ConnPsk { mine: Uint8Array | null; lookup: (tag: string, ch: Uint8Array) => Uint8Array | null; required: boolean }
 
 export class Conn {
   peer: PeerInfo | null = null;
@@ -127,6 +131,7 @@ export class Conn {
   private myPrivate: boolean;
   private privateFlow = false;
   private isRevoked?: (peer: PeerInfo) => boolean;
+  private psk: ConnPsk | null;
   /** 3.7: the peer's credential expiry (ms): checked with every heartbeat, not only at the handshake. */
   private peerExp = Infinity;
   /** 3.7.1 (aead2, both said it): frames sealed with node:crypto's AES-256-GCM (12-byte nonce from the counter, unique per key). */
@@ -145,7 +150,8 @@ export class Conn {
     this.custom = x.custom ?? (() => undefined);
     this.maxFrame = x.maxFrame ?? MAX_FRAME;
     this.rate = x.msgsPerSec ?? 2000; this.burst = x.burst ?? 4000; this.tokens = this.burst;
-    this.myPrivate = !!x.privateHello && mine.includes("hs2");
+    this.psk = x.psk ?? null;
+    this.myPrivate = (!!x.privateHello || !!this.psk?.required) && mine.includes("hs2");
     this.isRevoked = x.isRevoked;
     sock.setNoDelay?.(true);
     this.hsTimer = setTimeout(() => this.end("timeout"), HANDSHAKE_MS);
@@ -156,7 +162,7 @@ export class Conn {
     // x: what this side adds; an older peer ignores the field and both sides fall back to the version it knows
     // 3.6, a private hello: no credential, no key - a peer learns who this is only inside Noise (hs2 required of the peer)
     this.myHello = utf8(JSON.stringify(this.myPrivate
-      ? { p: "pv-lan", v: LAN_PROTO, ch: b64url(this.ch), x: [...this.mine], priv: 1 }
+      ? { p: "pv-lan", v: LAN_PROTO, ch: b64url(this.ch), x: [...this.mine], priv: 1, ...(this.psk?.mine && this.mine.includes("hs3") ? { pk: pskTag(this.psk.mine, this.ch) } : {}) }
       : { p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] }));
     this.frame(this.myHello);
   }
@@ -402,7 +408,7 @@ export class Conn {
    * 3.6: a private hello on either side - the peer's credential comes inside Noise (the payloads of messages 2 and 3),
    * never in the clear. Both must speak hs2; a peer that does not is refused (`old_peer`).
    */
-  private privateHello(f: Uint8Array, h: { p?: unknown; v?: unknown; ch?: unknown; x?: unknown }) {
+  private privateHello(f: Uint8Array, h: { p?: unknown; v?: unknown; ch?: unknown; x?: unknown; pk?: unknown }) {
     if (h.p !== "pv-lan" || h.v !== LAN_PROTO || typeof h.ch !== "string") return this.end("bad_hello");
     let ch: Uint8Array;
     try { ch = fromB64url(h.ch); } catch { return this.end("bad_hello"); }
@@ -413,8 +419,16 @@ export class Conn {
     if (order === 0) return this.end("bad_hello");
     this.privateFlow = true; this.peerCh = ch;
     const initiator = order < 0, theirs = f.slice();
-    const prologue = concat(utf8(TAG + " hs2 private"), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
-    this.noise = new NoiseXX(initiator, ed25519.utils.toMontgomerySecret(this.me.devSeed), prologue);
+    // 5.1 (hs3, both said it): Noise XXpsk0 with the key the initiator's tag names - the responder checks the initiator
+    // holds it on message 1, before it writes anything about itself; someone without the key learns nothing (a node that
+    // requires a key refuses every other private flow: an active prober no longer gets its credential)
+    let key: Uint8Array | null = null;
+    if (this.psk && this.mine.includes("hs3") && this.peerX.includes("hs3")) {
+      key = initiator ? this.psk.mine : typeof h.pk === "string" && h.pk.length <= 64 ? this.psk.lookup(h.pk, ch) : null;
+      if (!key) return this.end("bad_psk");
+    } else if (this.psk?.required) return this.end("old_peer");
+    const prologue = concat(utf8(TAG + (key ? " hs3 private" : " hs2 private")), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
+    this.noise = new NoiseXX(initiator, ed25519.utils.toMontgomerySecret(this.me.devSeed), prologue, undefined, key ? { at: [0], keys: [key] } : undefined);
     if (initiator) this.frame(this.noise.write());
   }
   private peerCh: Uint8Array = new Uint8Array(0);

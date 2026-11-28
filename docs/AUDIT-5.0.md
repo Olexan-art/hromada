@@ -70,7 +70,8 @@ process); the other tests were written against the fixed code only.
 
 ## Open: known limits, not fixed in 5.0
 
-1. **The private hello hides a node from passive observers only.** The responder sends its credential in Noise message 2,
+1. **The private hello hides a node from passive observers only.** (5.1: closed by `hideIdentity`, hs3 - Noise XXpsk0;
+   still open for nodes that do not turn it on.) The responder sends its credential in Noise message 2,
    before it knows who the initiator is, and the side with the smaller challenge is the initiator - a value the
    connecting side chooses. Anyone who can reach a listening node can therefore learn its credential (device id, owner
    hash, name). This is a property of Noise XX; hiding it from active probes needs a pre-shared key (a future addition,

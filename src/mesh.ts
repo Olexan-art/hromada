@@ -15,7 +15,7 @@
 //
 // Members are addressed by name and by what they can do: `advertise({ caps: ["gpu"] })`, then `callAny({ cap: "gpu" },
 // "infer", body)` - the least busy member with that cap is called, and the next one if it goes or times out.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -66,7 +66,18 @@ export interface MeshOptions {
    * Only the main one listens on the kept port, keeps the state and lets invited devices in.
    */
   slot?: number | "auto";
+  /**
+   * 5.1: hide who this device is from anyone outside the mesh - the private hello with a pre-shared key from the mesh's
+   * secret (hs3, Noise XXpsk0): a stranger who connects learns nothing, not even the credential. Peers without it are
+   * refused, so turn it on once every member runs 5.1 or later. Set on the founder, it is kept and given to members
+   * that join afterwards.
+   */
+  hideIdentity?: boolean;
 }
+
+/** 5.1: the mesh's pre-shared key (hs3), from its secret; an invite's own, from the invite's seed. */
+const meshPsk = (secret: string) => new Uint8Array(hkdfSync("sha256", Buffer.from(secret, "hex"), Buffer.alloc(0), "hromada mesh psk", 32));
+const invitePsk = (seed: Uint8Array) => new Uint8Array(hkdfSync("sha256", seed, Buffer.alloc(0), "hromada invite psk", 32));
 
 export interface MeshMember { dev: string; name: string; caps: string[]; role?: string; near?: boolean }
 
@@ -88,7 +99,9 @@ interface MeshState {
   addrs: Record<string, string[]>;
   /** members met (device id -> name): relay rooms are kept for those */
   known: Record<string, string>;
-  invites: Array<{ dev: string; role?: string; exp: number }>;
+  invites: Array<{ dev: string; role?: string; exp: number; /** 5.1: the invite's pre-shared key (hs3), base64url */ psk?: string }>;
+  /** 5.1: the mesh hides its members' identities (hs3 required) */
+  hide?: boolean;
   revoked: string[];
   /** the identities after the main one (MESH_SLOTS - 1) */
   slots?: Array<{ devSeed: string; cred: string; csig: string }>;
@@ -221,7 +234,7 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
   if (!st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can invite");
   const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
   const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
-  st.invites.push({ dev: g.dev, exp, ...(o.role ? { role: cleanName(o.role, "") } : {}) });
+  st.invites.push({ dev: g.dev, exp, psk: b64url(invitePsk(seed)), ...(o.role ? { role: cleanName(o.role, "") } : {}) });
   // 5.0: an address the invite cannot carry (a host name, IPv6, a port out of range) is an error, not silently left out
   const ip4 = /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/;
   const fits = (a: string) => ip4.test(a) && a.split(/[.:]/).slice(0, 4).every((x) => Number(x) <= 255) && Number(a.split(":")[1]) > 0 && Number(a.split(":")[1]) < 65536;
@@ -287,6 +300,8 @@ export class Mesh {
     this.node = new PeerNode({
       privateBeacon: true,
       reconnect: true,
+      // 5.1 (hideIdentity): hs3 with the mesh's key, and the keys of the invites still open (their guests join with them)
+      ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!))], required: true } } : {}),
       ...o.node,
       self: () => this.self,
       issuers: st.issuers.map(fromB64url),
@@ -329,6 +344,8 @@ export class Mesh {
       });
       save(o.dir, st);
     } else if (o.caps) st.caps = cleanCaps(o.caps);
+    if (o.hideIdentity !== undefined && st.issuerSeed && st.hide !== o.hideIdentity) { st.hide = o.hideIdentity; save(o.dir, st); }
+    else if (o.hideIdentity !== undefined && !st.issuerSeed) st.hide = o.hideIdentity;
     const n = (st.slots?.length ?? 0) + 1;
     const order = o.slot === "auto" ? Array.from({ length: n }, (_, i) => i) : [o.slot ?? 0];
     let slot = -1, lock: string | null = null;
@@ -453,7 +470,7 @@ export class Mesh {
     const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed);
     const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
-    return { ...c, more: extra, name, mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
+    return { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
   }
 
   /**
@@ -684,7 +701,10 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
   if (x.exp <= Date.now()) throw new HromadaError("expired", "the invite has expired");
   const g = guestCred(x.seed, x.exp), founder = b64url(x.founder);
   const guest: LanSelf = { cred: b64url(utf8(canonicalJson(g.body))), csig: b64url(x.csig), devSeed: x.seed };
-  const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
+  // 5.1: the guest opens with a private hello and the invite's own pre-shared key: a founder that hides its members' identities
+  // takes it (hs3); any other answers the private hello as before (hs2)
+  const gk = invitePsk(x.seed);
+  const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, privateHello: true, psk: { mine: () => gk, keys: () => [gk] }, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
   await n.start();
   try {
     const deadline = Date.now() + (o.timeoutMs ?? 60_000);
@@ -703,6 +723,7 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     const st: MeshState = {
       v: 1, mesh: r.mesh, secret: r.secret, issuers: [b64url(x.issuer)], founder, devSeed: b64url(devSeed), cred: r.cred, csig: r.csig, name,
       ...(typeof r.role === "string" && r.role ? { role: r.role } : {}),
+      ...(r.hide === true ? { hide: true } : {}),
       caps: cleanCaps(o.caps), addrs: x.addrs.length ? { [founder]: x.addrs } : {}, known: { [founder]: cleanName(r.founderName, "") }, invites: [], revoked: [],
     };
     const more = Array.isArray(r.more) ? r.more : [];

@@ -16,7 +16,8 @@ Key facts for code generation:
   `await mesh.rtt(dev)`; `await mesh.stop()`.
 - Method and stream names: lower case letters, digits, dashes (2-41 characters). Bodies: JSON values.
 - Errors: `HromadaError` with `.code` and `.hint`. Second process on the same `dir`: `slot: "auto"`.
-- CLI: `npx hromada init | invite | join <invite> | mcp expose --as N --cmd C [--allow a,b] | mcp bridge --server N | members | top | revoke <name>`.
+- CLI: `npx hromada init | invite [--qr] | join <invite> | mcp expose --as N --cmd C [--allow a,b] | mcp bridge --server N | members | top | revoke <name> | relay [--port P] | drop send <file> --to M | drop receive [--into DIR]`.
+- `import { dropSend, dropReceive } from "hromada/drop"`: files where only changed chunks travel. `createMesh({ hideIdentity: true })`: strangers learn nothing (5.1+ members only).
 
 ## Docs
 

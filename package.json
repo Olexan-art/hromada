@@ -1,6 +1,6 @@
 {
   "name": "hromada",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "type": "module",
   "description": "Zero-server encrypted P2P mesh for Node.js and AI agents: Noise XX, AES-256-GCM, invites, RPC, streams, multi-peer files, MCP over the mesh.",
   "license": "Apache-2.0",
@@ -40,6 +40,10 @@
     "./mcp": {
       "types": "./dist/mcp.d.ts",
       "import": "./dist/mcp.js"
+    },
+    "./drop": {
+      "types": "./dist/drop.d.ts",
+      "import": "./dist/drop.js"
     }
   },
   "files": [
@@ -81,6 +85,7 @@
     "@biomejs/biome": "2.6.6",
     "@types/node": "24.19.2",
     "hyperswarm": "4.17.2",
+    "qrcode": "1.5.4",
     "tsx": "4.20.6",
     "typescript": "7.0.2"
   },

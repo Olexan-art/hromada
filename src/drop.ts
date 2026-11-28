@@ -1,0 +1,201 @@
+// hromada drop (5.1): a file to a member, where only what the other side does not have yet travels. The sender cuts the
+// file into content-defined chunks (a rolling gear hash, as FastCDC: an edit changes only the chunks around it) and
+// offers their SHA-256; the receiver cuts its own earlier copy of that file the same way and asks only for the chunks it
+// lacks. The new file is put together in `<name>.part` beside the old one, checked whole against its SHA-256, then renamed.
+//
+//   rpc pvm-drop-offer  { name, size, sha256, chunks: [[len, sha256], ...] }  ->  { id, need: [chunk indices] }
+//   stream pvm-drop     "{"drop":id}\n", then for each needed chunk: index u32 | length u32 | bytes
+//   rpc pvm-drop-done   { id }  ->  { ok, reused }   (once the receiver has checked and renamed the file)
+//
+// Only members may drop, never an invite's guest; the receiver names the folder, the sender's file name is a hint
+// (safeName), and `from` narrows who may send (device ids or credential names).
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { open, rename, rm, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
+import type { Mesh } from "./mesh.js";
+import { HromadaError, safeName } from "./proto.js";
+import type { PvStream } from "./stream.js";
+
+export const DROP_CHUNK = { min: 16 * 1024, avg: 64 * 1024, max: 256 * 1024 };
+const MAX_CHUNKS = 400_000;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+const GEAR = (() => { const g = new Uint32Array(256); let x = 0x9e3779b9; for (let i = 0; i < 256; i++) { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; g[i] = x; } return g; })();
+const topBits = (k: number) => (k >= 32 ? 0xffffffff : (((1 << k) - 1) << (32 - k)) >>> 0);
+const BITS = Math.round(Math.log2(DROP_CHUNK.avg)), MASK_S = topBits(BITS + 2), MASK_L = topBits(BITS - 2);
+/** Where the chunk that starts at buf[0] ends, within the first `n` bytes. */
+export function dropCut(buf: Uint8Array, n: number): number {
+  if (n <= DROP_CHUNK.min) return n;
+  const end = Math.min(n, DROP_CHUNK.max), mid = Math.min(end, DROP_CHUNK.avg);
+  let h = 0, i = DROP_CHUNK.min;
+  for (; i < mid; i++) { h = ((h << 1) + GEAR[buf[i]!]!) >>> 0; if ((h & MASK_S) === 0) return i + 1; }
+  for (; i < end; i++) { h = ((h << 1) + GEAR[buf[i]!]!) >>> 0; if ((h & MASK_L) === 0) return i + 1; }
+  return end;
+}
+
+export interface DropChunk { off: number; len: number; sha: string }
+/** A file's content-defined chunks and its whole SHA-256, read once. */
+export async function dropScan(path: string): Promise<{ size: number; sha256: string; chunks: DropChunk[] }> {
+  const whole = createHash("sha256"), chunks: DropChunk[] = [];
+  let buf: Buffer = Buffer.alloc(0), off = 0;
+  const cut = (final: boolean) => {
+    while (buf.length && (final || buf.length >= DROP_CHUNK.max)) {
+      const n = dropCut(buf, buf.length), c = buf.subarray(0, n);
+      chunks.push({ off, len: n, sha: createHash("sha256").update(c).digest("hex") });
+      whole.update(c); off += n; buf = buf.subarray(n);
+    }
+  };
+  for await (const d of createReadStream(path, { highWaterMark: 4 * 1024 * 1024 })) { buf = buf.length ? Buffer.concat([buf, d as Buffer]) : (d as Buffer); cut(false); }
+  cut(true);
+  return { size: off, sha256: whole.digest("hex"), chunks };
+}
+
+// ---------- receiving ----------
+
+export interface DropReceiveOptions {
+  /** The folder files land in. */
+  into: string;
+  /** Members that may drop here (device ids or credential names); default: every member. */
+  from?: string[];
+  /** The largest file taken (20 GB). */
+  maxBytes?: number;
+  /** A file arrived (ok) or did not (code). */
+  onFile?: (e: { name: string; from: string; ok: boolean; code?: string; size: number; chunks: number; reused: number }) => void;
+}
+
+interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>> | null; ready: Promise<void>; done?: Promise<{ ok: boolean; code?: string }> }
+
+/** Takes files members drop on this device. Returns a function that stops taking them. */
+export function dropReceive(mesh: Mesh, o: DropReceiveOptions): () => void {
+  const live = new Map<number, Incoming>();
+  let nextId = 1, stopped = false;
+  const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
+  const allowed = (dev: string) => !o.from || o.from.includes(dev) || o.from.includes(credName(dev));
+
+  mesh.serve("pvm-drop-offer", (b) => typeof b === "object" && b !== null, async (member, body) => {
+    if (stopped || !allowed(member.dev)) throw new HromadaError("refused");
+    const b = body as { name?: unknown; size?: unknown; sha256?: unknown; chunks?: unknown };
+    if (typeof b.name !== "string" || !Number.isSafeInteger(b.size) || (b.size as number) < 0 || typeof b.sha256 !== "string" || !HEX64.test(b.sha256) || !Array.isArray(b.chunks) || b.chunks.length > MAX_CHUNKS) throw new HromadaError("bad_offer");
+    if ((b.size as number) > (o.maxBytes ?? 20e9)) throw new HromadaError("too_large");
+    if ([...live.values()].filter((x) => x.dev === member.dev).length >= 2 || live.size >= 8) throw new HromadaError("busy");
+    const chunks = b.chunks as Array<[number, string]>, offs: number[] = [];
+    let total = 0;
+    for (const c of chunks) {
+      if (!Array.isArray(c) || !Number.isSafeInteger(c[0]) || c[0] < 1 || c[0] > DROP_CHUNK.max || typeof c[1] !== "string" || !HEX64.test(c[1])) throw new HromadaError("bad_offer");
+      offs.push(total); total += c[0];
+    }
+    if (total !== b.size) throw new HromadaError("bad_offer");
+    const name = safeName(b.name), path = join(o.into, name), part = path + ".part";
+    // what this side has already: its earlier copy of the file, cut the same way
+    const have = new Map<string, DropChunk>();
+    if (existsSync(path)) { try { for (const c of (await dropScan(path)).chunks) have.set(c.sha, c); } catch { /* unreadable: take it all */ } }
+    const need = new Set<number>();
+    chunks.forEach((c, i) => { if (!have.has(c[1])) need.add(i); });
+    const id = nextId++ >>> 0;
+    const x: Incoming = { id, dev: member.dev, who: credName(member.dev) || member.name, name, path, part, size: total, sha256: b.sha256, chunks, offs, need: new Set(need), got: 0, reused: chunks.length - need.size, fh: null, ready: Promise.resolve() };
+    if (!need.size) x.done = Promise.resolve({ ok: true }); // nothing to send: no stream comes
+    // the chunks this side has go into the part now, from the earlier copy
+    x.ready = (async () => {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(o.into, { recursive: true });
+      x.fh = await open(part, "w");
+      await x.fh.truncate(total);
+      if (x.reused) {
+        const old = await open(path, "r");
+        try {
+          for (let i = 0; i < chunks.length; i++) {
+            if (need.has(i)) continue;
+            const src = have.get(chunks[i]![1])!, buf = Buffer.allocUnsafe(src.len);
+            await old.read(buf, 0, src.len, src.off);
+            await x.fh.write(buf, 0, src.len, offs[i]);
+          }
+        } finally { await old.close(); }
+      }
+    })();
+    live.set(id, x);
+    return { id, need: [...need] };
+  });
+
+  mesh.node.onStream("pvm-drop", (peer, s: PvStream) => {
+    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing = Promise.resolve();
+    s.on("data", (d: Buffer) => {
+      buf = buf.length ? Buffer.concat([buf, d]) : d;
+      if (!head) {
+        const i = buf.indexOf(10); if (i < 0) { if (buf.length > 256) s.end(); return; }
+        let id = -1; try { id = Number((JSON.parse(buf.subarray(0, i).toString()) as { drop?: unknown }).drop); } catch { /* below */ }
+        const x = live.get(id);
+        if (!x || x.dev !== peer.dev) { s.end(); return; }
+        head = x; buf = buf.subarray(i + 1);
+      }
+      const x = head;
+      while (buf.length >= 8) {
+        const idx = buf.readUInt32BE(0), len = buf.readUInt32BE(4);
+        if (!x.need.has(idx) || len !== x.chunks[idx]![0]) { s.end(); return; }
+        if (buf.length < 8 + len) break;
+        const data = Buffer.from(buf.subarray(8, 8 + len)); buf = buf.subarray(8 + len);
+        x.need.delete(idx);
+        if (createHash("sha256").update(data).digest("hex") !== x.chunks[idx]![1]) { s.end(); return; }
+        writing = writing.then(async () => { await x.ready; await x.fh!.write(data, 0, len, x.offs[idx]); x.got++; });
+      }
+    });
+    s.on("end", () => { if (head) head.done = writing.then(() => ({ ok: true })); });
+  });
+
+  mesh.serve("pvm-drop-done", (b) => typeof b === "object" && b !== null && Number.isSafeInteger((b as { id?: unknown }).id), async (member, body) => {
+    const x = live.get((body as { id: number }).id);
+    if (!x || x.dev !== member.dev) throw new HromadaError("refused");
+    live.delete(x.id);
+    const fail = async (code: string) => { await x.fh?.close().catch(() => {}); await rm(x.part, { force: true }); o.onFile?.({ name: x.name, from: x.who, ok: false, code, size: x.size, chunks: x.chunks.length, reused: x.reused }); return { ok: false, code }; };
+    try {
+      await x.ready;
+      for (let t = 0; t < 600 && !x.done; t++) await new Promise((r) => setTimeout(r, 50)); // the stream's last bytes
+      await x.done;
+      if (x.need.size) return await fail("missing");
+      await x.fh!.close(); x.fh = null;
+      const h = createHash("sha256");
+      for await (const d of createReadStream(x.part)) h.update(d as Buffer);
+      if (h.digest("hex") !== x.sha256 || (await stat(x.part)).size !== x.size) return await fail("checksum");
+      await rename(x.part, x.path);
+      o.onFile?.({ name: x.name, from: x.who, ok: true, size: x.size, chunks: x.chunks.length, reused: x.reused });
+      return { ok: true, reused: x.reused };
+    } catch { return await fail("io"); }
+  });
+
+  return () => { stopped = true; };
+}
+
+// ---------- sending ----------
+
+export interface DropResult { name: string; size: number; chunks: number; reused: number; sentBytes: number }
+
+/** Drops `file` on a member (device id or name): only the chunks the member lacks travel. Rejects with a HromadaError. */
+export async function dropSend(mesh: Mesh, to: string, file: string, o: { name?: string; onProgress?: (p: { sentChunks: number; needChunks: number; sentBytes: number }) => void; timeoutMs?: number } = {}): Promise<DropResult> {
+  const m = mesh.members().find((x) => x.dev === to) ?? mesh.members().find((x) => x.name === to);
+  if (!m) throw new HromadaError("gone", `${to} is not connected`);
+  const scan = await dropScan(file), name = o.name ?? basename(file);
+  if (scan.chunks.length > MAX_CHUNKS) throw new HromadaError("too_large");
+  const offer = (await mesh.call(m.dev, "pvm-drop-offer", { name, size: scan.size, sha256: scan.sha256, chunks: scan.chunks.map((c) => [c.len, c.sha]) }, { timeoutMs: o.timeoutMs ?? 120_000 })) as { id: number; need: number[] };
+  const need = offer.need.filter((i) => Number.isSafeInteger(i) && i >= 0 && i < scan.chunks.length);
+  let sentBytes = 0, sentChunks = 0;
+  if (need.length) {
+    const s = mesh.node.openStream(m.dev, "pvm-drop");
+    s.write(Buffer.from(JSON.stringify({ drop: offer.id }) + "\n"));
+    const fh = await open(file, "r");
+    try {
+      for (const i of need) {
+        const c = scan.chunks[i]!, rec = Buffer.allocUnsafe(8 + c.len);
+        rec.writeUInt32BE(i, 0); rec.writeUInt32BE(c.len, 4);
+        await fh.read(rec, 8, c.len, c.off);
+        if (s.ended) throw new HromadaError("gone", "the transfer was cut");
+        if (!s.write(rec)) await new Promise<void>((r) => s.once("drain", () => r()));
+        sentBytes += c.len; sentChunks++;
+        o.onProgress?.({ sentChunks, needChunks: need.length, sentBytes });
+      }
+    } finally { await fh.close(); }
+    s.end();
+  }
+  const done = (await mesh.call(m.dev, "pvm-drop-done", { id: offer.id }, { timeoutMs: o.timeoutMs ?? 120_000 })) as { ok: boolean; code?: string };
+  if (!done.ok) throw new HromadaError(done.code === "checksum" ? "checksum" : "failed", `the receiver could not keep the file (${done.code})`);
+  return { name, size: scan.size, chunks: scan.chunks.length, reused: scan.chunks.length - need.length, sentBytes };
+}

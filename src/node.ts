@@ -11,6 +11,7 @@ import net from "node:net";
 import { CORE_CHECKS, isObj, isU32, safely } from "./checks.js";
 import { devOf } from "./cred.js";
 import { Conn, type Msg, type Wire } from "./conn.js";
+import { pskTag } from "./noise.js";
 import { FileService } from "./files.js";
 import { SwarmFiles, type FileManifest, type SwarmFetchResult } from "./swarmfile.js";
 import { type PvStream, Streams } from "./stream.js";
@@ -166,8 +167,11 @@ export class PeerNode {
     if (from) this.pendingBy.set(from, (this.pendingBy.get(from) ?? 0) + 1);
     let counted = !!from;
     const release = () => { if (!counted) return; counted = false; const n = (this.pendingBy.get(from) ?? 1) - 1; if (n > 0) this.pendingBy.set(from, n); else this.pendingBy.delete(from); };
-    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, this.o.protocol ?? PROTO_CAPS, this.o.requireProto ?? [], timingsOf(this.o.timings),
-      { custom: (t) => this.handlers.get(t)?.check, maxFrame: L.maxFrame, msgsPerSec: L.msgsPerSec, burst: L.burst, privateHello: this.o.privateHello, isRevoked: this.o.isRevoked });
+    // 5.1 (hs3): said only by a node that has a pre-shared key
+    const psk = this.o.psk, mine = psk ? [...(this.o.protocol ?? PROTO_CAPS), "hs3"] : (this.o.protocol ?? PROTO_CAPS);
+    const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, mine, this.o.requireProto ?? [], timingsOf(this.o.timings),
+      { custom: (t) => this.handlers.get(t)?.check, maxFrame: L.maxFrame, msgsPerSec: L.msgsPerSec, burst: L.burst, privateHello: this.o.privateHello, isRevoked: this.o.isRevoked,
+        ...(psk ? { psk: { mine: safely(() => psk.mine(), null), lookup: (tag, ch) => safely(() => psk.keys(), [] as readonly Uint8Array[]).find((k) => pskTag(k, ch) === tag) ?? null, required: !!psk.required } } : {}) });
     c.near = near; c.link = link;
     this.conns.add(c);
     c.onReady = (x) => {

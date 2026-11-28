@@ -147,6 +147,13 @@ export interface LanOptions {
    * offers and application messages are refused or ignored. hromada/mesh uses it for an invite's guest identity.
    */
   restrict?: (peer: PeerInfo) => readonly string[] | null;
+  /**
+   * 5.1 (hs3): a pre-shared key for the private hello - Noise XXpsk0, so a peer without the key learns nothing, not even
+   * this node's credential. `mine`: the key this node uses when it starts a handshake; `keys`: every key it accepts (its
+   * own included). `required`: refuse peers that do not use one (only once every peer is 5.1 or later); it implies
+   * privateHello. hromada/mesh sets this from the mesh's secret (`hideIdentity`).
+   */
+  psk?: { mine: () => Uint8Array | null; keys: () => readonly Uint8Array[]; required?: boolean };
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }
@@ -191,6 +198,7 @@ export const ERROR_HINTS: Readonly<Record<string, string>> = {
   bad_ttl: "A ttl is a number with ms, s, m, h or d, for example \"10m\".",
   bad_addr: "An invite address is IPv4 a.b.c.d:port. For a host name or IPv6, run a relay (hromada/relay) and pass --relay.",
   ambiguous: "Two devices carry that name. Use the device id (hromada members and top show it).",
+  bad_psk: "The peer uses a pre-shared key this node does not know: it belongs to another mesh, or its invite is used or expired.",
   bad_name: "Names are letters, digits, dot, dash and underscore (40 at most).",
   bad_type: "Message types, methods and stream kinds are lower case letters, digits and dashes (2-41).",
   taken: "That name is already in use here. Pick another.",
@@ -210,5 +218,5 @@ export const PvlinkError = HromadaError;
 export type PvlinkError = HromadaError;
 
 /** Why a connection was refused or ended: codes only, never an address. */
-export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate" | "revoked";
+export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate" | "revoked" | "bad_psk";
 

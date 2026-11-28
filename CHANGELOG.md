@@ -3,6 +3,24 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.1.0 - unreleased
+
+- **hideIdentity** (hs3): the private hello with a pre-shared key - Noise XXpsk0, checked against every XXpsk vector of
+  snow and cacophony. The responder checks the initiator holds the key on message 1, before it writes anything about
+  itself: a stranger who connects learns nothing, not even the credential (the open item 1 of the 5.0 review). The
+  hello carries a tag of the key that changes with every connection. Core option `psk` (`required` refuses peers
+  without one); `createMesh({ hideIdentity: true })` derives it from the mesh's secret, gives each invite a key of its
+  own, and passes the setting on to members that join. New refusal code `bad_psk`. Peers before 5.1 cannot connect to a
+  node that requires it, so turn it on once every member runs 5.1.
+- **hromada drop**: `hromada drop send <file> --to <member>` and `hromada drop receive [--into DIR] [--from a,b]`
+  (`hromada/drop`: `dropSend`, `dropReceive`). The file is cut into content-defined chunks; the receiver cuts its earlier
+  copy the same way and asks only for the chunks it lacks. 1000 bytes inserted into 8 MB: under 600 KB travel. Checked
+  whole before it replaces the old copy; members only, `from` narrows who.
+- **hromada relay** `[--port 41819] [--host H]`: a relay in one command, for any server both sides reach.
+- **hromada invite --qr**: the invite as a QR code in the terminal (an encoder of its own - no new dependency -
+  checked module for module against another implementation for versions 1-40).
+- `PeerNode.startDiscovery(port?)` is public (5.0.1 had it in the field check only).
+
 ## 5.0.1 - 2026-11-28
 
 - The package is lighter: no source maps (they pointed at `src/`, which the package does not ship) - 48 files instead

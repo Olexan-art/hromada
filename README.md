@@ -40,6 +40,16 @@ npx hromada join hromada://... --name laptop
 # in your AI client's MCP config:   "command": "npx", "args": ["hromada", "mcp", "bridge", "--server", "files"]
 ```
 
+## Send a file (only what changed travels)
+
+```sh
+npx hromada drop receive --into ~/inbox          # on the receiving computer (keeps running)
+npx hromada drop send ./video.mp4 --to nas         # again after an edit: only the changed chunks go
+```
+
+No shared network? `npx hromada relay` on any server both reach, then `--relay host:41819` everywhere. `npx hromada
+invite --qr` shows the invite as a QR code.
+
 The bridge runs where the client expects the server and carries its stdio over the mesh. `npx hromada top` shows who
 is connected, how (LAN, direct, DHT, relay), the round trip and MB/s; the founder can revoke a member from there.
 
@@ -52,6 +62,7 @@ is connected, how (LAN, direct, DHT, relay), the round trip and MB/s; the founde
 | **Channel** | AES-256-GCM frames (JS XChaCha20-Poly1305 where AES-GCM is missing), one-way rekey every 100k frames / 5 min / 16 GiB. |
 | **Finding peers** | LAN broadcast on every subnet (a rotating private beacon), the founder's addresses, a relay you run, the Hyperswarm DHT (optional). A relayed peer moves to a direct link when one appears. |
 | **Talking** | `call` / `serve` (rpc), `callAny` by capability with failover, binary streams with backpressure, resumable files, one file from several peers checked against a signed manifest. |
+| **Privacy** | `hideIdentity` (5.1): with the mesh's pre-shared key (Noise XXpsk0) a stranger who connects learns nothing, not even who the device is. |
 | **Membership** | One-time invites (a string of about 260 characters), names and caps, revocation of every identity of a device (signed, passed member to member), 8 identities per device for processes open at once. |
 | **Compatibility** | The wire (`pv-lan/1`) is unchanged since 1.0; additions are negotiated. 5.0 is tested against 3.6.1, 3.9, 4.0 and 4.3. |
 
@@ -97,7 +108,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 70 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 85 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only

@@ -114,7 +114,9 @@ A binary frame before the connection is open ends it. A binary type this version
 
 Every JSON message is an object with a string `t`. The core node (`PeerNode`) knows the types below; applications may
 layer their own message types with `handle` (unknown types are ignored by a peer without a handler). hromada/mesh uses
-`pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`. 5.0: `pvm-ad` may carry `rl: { b, s }`, a
+`pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`; 5.1, hromada/drop: the rpc methods `pvm-drop-offer`
+{ name, size, sha256, chunks: [[length, sha256]] } -> { id, need }, `pvm-drop-done` { id } -> { ok }, and the stream kind
+`pvm-drop` (`{"drop":id}` and a newline, then index u32, length u32 and the bytes of each needed chunk). 5.0: `pvm-ad` may carry `rl: { b, s }`, a
 revocation list the founder signed with the issuer key (`b`: base64url canonical JSON `{ v: 1, mesh, seq, revoked }`,
 `s`: Ed25519 signature); members keep the one with the highest `seq` and pass it on. **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
@@ -151,6 +153,7 @@ revoked by the application (`isRevoked`), the connection ends (`expired`, `revok
 | rpc1 | 3.9 | `rpc` {id, m, b} and `rpcr` {id, ok, b?, code?}: a call and its answer |
 | aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 | lk1 | 5.0 | duplicates are ranked by link type first (no new message: only the rule in section 6) |
+| hs3 | 5.1 | the private hello with a pre-shared key: Noise_XXpsk0_25519_ChaChaPoly_SHA256, prologue `"pv-lan/1 hs3 private" || initiator's hello || responder's hello`. Each private hello may carry `pk`: base64url of the first 16 bytes of HMAC-SHA256(key, "pv-lan/1 hs3 id" || ch). When both list hs3, the initiator uses its key and the responder finds the key whose tag matches the initiator's `pk` (`bad_psk` if none); message 1 then carries a tag the responder checks before it writes message 2. A node that requires a key refuses a private flow without hs3 (`old_peer`). Said only by a node that has a key. |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
 (`old_peer`). Reserved prefixes: `x-` for experiments, `pvm-` for hromada/mesh.

@@ -17,6 +17,24 @@ function hkdf2(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
   const temp = hmac(sha256, ck, ikm), o1 = hmac(sha256, temp, new Uint8Array([1]));
   return [o1, hmac(sha256, temp, concat(o1, new Uint8Array([2])))];
 }
+function hkdf3(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array, Uint8Array] {
+  const temp = hmac(sha256, ck, ikm), o1 = hmac(sha256, temp, new Uint8Array([1])), o2 = hmac(sha256, temp, concat(o1, new Uint8Array([2])));
+  return [o1, o2, hmac(sha256, temp, concat(o2, new Uint8Array([3])))];
+}
+
+/**
+ * 5.1: pre-shared keys (the Noise spec's psk modifier, section 9): `at` the positions (0: the start of message 1; n: the
+ * end of message n), `keys` one 32-byte key for each, in that order. hromada uses psk0 (hs3): the responder checks the
+ * initiator holds the key on message 1, before it sends anything about itself.
+ */
+export interface NoisePsk { at: readonly number[]; keys: readonly Uint8Array[] }
+/**
+ * 5.1 (hs3): the tag a private hello carries to say which pre-shared key it uses, without naming it: HMAC of the key and
+ * the hello's own challenge, so it differs on every connection and links no two of them. The responder finds the key by
+ * computing it for each key it knows.
+ */
+export const pskTag = (key: Uint8Array, ch: Uint8Array): string => Buffer.from(hmac(sha256, key, concat(utf8("pv-lan/1 hs3 id"), ch))).subarray(0, 16).toString("base64url");
+export const noiseName = (psk?: NoisePsk) => (psk?.at.length ? `Noise_XX${psk.at.map((a) => "psk" + a).join("+")}_25519_ChaChaPoly_SHA256` : NOISE_XX);
 
 /** A Noise CipherState: ChaChaPoly with the IETF nonce (4 zero bytes, then the 64-bit counter, little-endian). */
 export class CipherState {
@@ -40,6 +58,7 @@ class Symmetric {
   constructor(name: string) { const b = utf8(name); this.h = b.length <= 32 ? concat(b, new Uint8Array(32 - b.length)) : sha256(b); this.ck = this.h; }
   mixHash(d: Uint8Array) { this.h = sha256(concat(this.h, d)); }
   mixKey(ikm: Uint8Array) { const [ck, k] = hkdf2(this.ck, ikm); this.ck = ck; this.cs.setKey(k); }
+  mixKeyAndHash(ikm: Uint8Array) { const [ck, h, k] = hkdf3(this.ck, ikm); this.ck = ck; this.mixHash(h); this.cs.setKey(k); }
   encryptAndHash(pt: Uint8Array) { const ct = this.cs.encrypt(this.h, pt); this.mixHash(ct); return ct; }
   decryptAndHash(ct: Uint8Array) { const pt = this.cs.decrypt(this.h, ct); this.mixHash(ct); return pt; }
   split(): [Uint8Array, Uint8Array] { return hkdf2(this.ck, new Uint8Array(0)); }
@@ -53,19 +72,30 @@ export interface NoiseDone { send: Uint8Array; recv: Uint8Array; remoteStatic: U
  * `done` holds the keys. Any failure throws (a tag that does not verify, a short message): the caller ends the connection.
  */
 export class NoiseXX {
-  private ss = new Symmetric(NOISE_XX);
+  private ss: Symmetric;
+  private pskUsed = 0;
   private e: Uint8Array; private ePub: Uint8Array;
   private sPub: Uint8Array;
   private re: Uint8Array | null = null;
   private rs: Uint8Array | null = null;
   private step = 0;
   done: NoiseDone | null = null;
-  constructor(readonly initiator: boolean, private s: Uint8Array, prologue: Uint8Array, e?: Uint8Array) {
+  constructor(readonly initiator: boolean, private s: Uint8Array, prologue: Uint8Array, e?: Uint8Array, private psk?: NoisePsk) {
+    this.ss = new Symmetric(noiseName(psk));
     this.sPub = x25519.getPublicKey(s);
     this.e = e ?? x25519.utils.randomSecretKey(); this.ePub = x25519.getPublicKey(this.e);
     this.ss.mixHash(prologue);
   }
   private dh(priv: Uint8Array, pub: Uint8Array) { return x25519.getSharedSecret(priv, pub); }
+  /** A psk token at this position, if the pattern has one. */
+  private pskAt(pos: number) {
+    if (!this.psk?.at.includes(pos)) return;
+    const k = this.psk.keys[this.pskUsed++];
+    if (k?.length !== 32) throw new Error("noise: a 32-byte psk is needed");
+    this.ss.mixKeyAndHash(k);
+  }
+  /** An e token: MixHash, and in a psk handshake MixKey too (spec section 9.2). */
+  private eToken(pub: Uint8Array) { this.ss.mixHash(pub); if (this.psk?.at.length) this.ss.mixKey(pub); }
   /** Is it this side's turn to write? */
   /** The peer's static key once a message has carried it (message 2 for the initiator, 3 for the responder). */
   get remoteStatic(): Uint8Array | null { return this.rs; }
@@ -77,13 +107,15 @@ export class NoiseXX {
     if (!this.writes) throw new Error("noise: not this side's turn");
     const ss = this.ss;
     let out: Uint8Array;
-    if (this.step === 0) { ss.mixHash(this.ePub); out = concat(this.ePub, ss.encryptAndHash(payload)); }
+    if (this.step === 0) { this.pskAt(0); this.eToken(this.ePub); this.pskAt(1); out = concat(this.ePub, ss.encryptAndHash(payload)); }
     else if (this.step === 1) {
-      ss.mixHash(this.ePub); ss.mixKey(this.dh(this.e, this.re!));
+      this.eToken(this.ePub); ss.mixKey(this.dh(this.e, this.re!));
       const s = ss.encryptAndHash(this.sPub); ss.mixKey(this.dh(this.s, this.re!));
+      this.pskAt(2);
       out = concat(this.ePub, s, ss.encryptAndHash(payload));
     } else {
       const s = ss.encryptAndHash(this.sPub); ss.mixKey(this.dh(this.s, this.re!));
+      this.pskAt(3);
       out = concat(s, ss.encryptAndHash(payload));
     }
     this.next();
@@ -96,15 +128,17 @@ export class NoiseXX {
     let payload: Uint8Array;
     if (this.step === 0) {
       if (msg.length < DHLEN) throw new Error("noise: short message");
-      this.re = msg.slice(0, DHLEN); ss.mixHash(this.re); payload = ss.decryptAndHash(msg.subarray(DHLEN));
+      this.pskAt(0); this.re = msg.slice(0, DHLEN); this.eToken(this.re); this.pskAt(1); payload = ss.decryptAndHash(msg.subarray(DHLEN));
     } else if (this.step === 1) {
       if (msg.length < DHLEN + DHLEN + TAGLEN + TAGLEN) throw new Error("noise: short message");
-      this.re = msg.slice(0, DHLEN); ss.mixHash(this.re); ss.mixKey(this.dh(this.e, this.re));
+      this.re = msg.slice(0, DHLEN); this.eToken(this.re); ss.mixKey(this.dh(this.e, this.re));
       this.rs = ss.decryptAndHash(msg.subarray(DHLEN, DHLEN * 2 + TAGLEN)); ss.mixKey(this.dh(this.e, this.rs));
+      this.pskAt(2);
       payload = ss.decryptAndHash(msg.subarray(DHLEN * 2 + TAGLEN));
     } else {
       if (msg.length < DHLEN + TAGLEN + TAGLEN) throw new Error("noise: short message");
       this.rs = ss.decryptAndHash(msg.subarray(0, DHLEN + TAGLEN)); ss.mixKey(this.dh(this.e, this.rs));
+      this.pskAt(3);
       payload = ss.decryptAndHash(msg.subarray(DHLEN + TAGLEN));
     }
     this.next();

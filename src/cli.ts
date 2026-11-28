@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { bridgeMcp, exposeMcp } from "./mcp.js";
 import { createInviteOffline, createMesh, joinMesh, type MeshOptions } from "./mesh.js";
 import { ERROR_HINTS } from "./proto.js";
+import { renderQr } from "./qr.js";
+import { startRelay } from "./relay.js";
 import { runTop } from "./top.js";
 
 const say = (s: string) => process.stderr.write(s + "\n");
@@ -25,13 +27,16 @@ const hostPort = (s: string | undefined) => { if (!s) return undefined; const i 
 const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no server and no open port
 
   init    [--name N]                       found a mesh on this computer
-  invite  [--ttl 10m] [--addr host:port]   print a one-time invite (the mesh must be open here: expose, or init once)
+  invite  [--ttl 10m] [--addr host:port] [--qr]   print a one-time invite (--qr: also as a QR code for a phone camera)
   join    <invite> [--name N]              join a mesh with an invite
   mcp expose --as NAME --cmd "COMMAND" [--allow a,b]   serve a stdio MCP server to the mesh (keeps running)
   mcp bridge --server NAME [--peer P]      run in the AI client's MCP config instead of the server
   members                                  who is connected now
   top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
   revoke  <name|device>                    founder: a member that may not come back (all its identities)
+  relay   [--port 41819] [--host 0.0.0.0]  run a relay (on any server both sides reach; members pass --relay host:port)
+  drop    send <file> --to <member>        send a file; only the chunks the other side does not have yet travel
+  drop    receive [--into DIR]             take files members drop here (keeps running; --from a,b narrows who)
 
   --version                                print the version
 
@@ -57,7 +62,10 @@ async function main() {
     }
     case "invite": {
       const addr = flag("addr");
-      process.stdout.write(createInviteOffline({ dir, ...(flag("ttl") ? { ttl: flag("ttl") } : {}), ...(addr ? { addrs: [addr] } : {}), ...(relay ? { relay } : {}) }) + "\n");
+      const invite = createInviteOffline({ dir, ...(flag("ttl") ? { ttl: flag("ttl") } : {}), ...(addr ? { addrs: [addr] } : {}), ...(relay ? { relay } : {}) });
+      process.stdout.write(invite + "\n");
+      // 5.1: the same invite as a QR code (on stderr: stdout stays the invite alone, for scripts)
+      if (has("qr")) say("\n" + renderQr(invite) + "\n");
       say("one device can join with it; the mesh must be open on this computer meanwhile (hromada mcp expose ...)");
       return;
     }
@@ -116,6 +124,39 @@ async function main() {
         say(`revoked ${target}: disconnected now; the signed list reaches every member through the others`);
       } finally { await m.stop(); }
       return;
+    }
+    case "relay": {
+      // 5.1: a relay in one line - for two members that cannot reach each other directly (no open port at home)
+      const port = Number(flag("port") ?? 41819), host = flag("host");
+      const r = await startRelay({ port, ...(host ? { host } : {}) });
+      say(`relay on port ${r.port}${host ? " (" + host + ")" : ""}: members pass --relay <this server's address>:${r.port}. It sees only encrypted bytes; Ctrl+C stops`);
+      const stop = async () => { await r.close(); process.exit(0); };
+      process.on("SIGINT", stop); process.on("SIGTERM", stop);
+      return;
+    }
+    case "drop": {
+      const { dropReceive, dropSend } = await import("./drop.js");
+      if (argv[1] === "send") {
+        const file = argv[2], to = flag("to");
+        if (!file || !to) throw new Error("drop send <file> --to <member>");
+        const m = await createMesh(side);
+        try {
+          await new Promise((r) => setTimeout(r, 1500)); // members are met first
+          const r = await dropSend(m, to, file, { onProgress: (p) => process.stderr.write(`\r${p.sentChunks}/${p.needChunks} chunks, ${(p.sentBytes / 1e6).toFixed(1)} MB`) });
+          say(`\n${r.name}: ${(r.size / 1e6).toFixed(1)} MB, ${r.reused} of ${r.chunks} chunks were there already, ${(r.sentBytes / 1e6).toFixed(1)} MB sent`);
+        } finally { await m.stop(); }
+        return;
+      }
+      if (argv[1] === "receive") {
+        const into = flag("into") ?? join(os.homedir(), "hromada-drop"), from = flag("from")?.split(",").map((x) => x.trim()).filter(Boolean);
+        const m = await createMesh(base);
+        dropReceive(m, { into, ...(from ? { from } : {}), onFile: (e) => say(`${new Date().toISOString()} ${e.name} from ${e.from}: ${e.ok ? "ok" : "failed (" + e.code + ")"}, ${e.reused}/${e.chunks} chunks reused`) });
+        say(`taking files into ${into}${from ? " from " + from.join(", ") : " from every member (--from narrows that)"}; Ctrl+C stops`);
+        const stop = async () => { await m.stop(); process.exit(0); };
+        process.on("SIGINT", stop); process.on("SIGTERM", stop);
+        return;
+      }
+      throw new Error("drop send <file> --to <member>  |  drop receive [--into DIR]");
     }
     default:
       say(HELP);
