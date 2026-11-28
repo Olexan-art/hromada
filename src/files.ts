@@ -10,7 +10,7 @@ import { MAX_FILE_CHUNK, type FileMeta, type FileResult, type LanOptions } from 
 /** The answers a file transfer waits for (fileReply, fileAck, fileDone), as checked by checkMsg. */
 type FileWaitMsg = { t: string; ok?: boolean; code?: string; have?: number; id?: number; i?: number };
 /** A file coming in: written to `part` (with `side` naming the file), renamed to `path` when it checks out. */
-interface Incoming { conn: Conn; meta: FileMeta; path: string; part: string; side: string; fh: FileHandle | null; overwrite: boolean; writes: Set<Promise<void>>; bad: boolean; hash: ReturnType<typeof createHash>; hashedTo: number; inOrder: boolean }
+interface Incoming { conn: Conn; meta: FileMeta; path: string; part: string; side: string; fh: FileHandle | null; overwrite: boolean; writes: Set<Promise<void>>; bad: boolean; hash: ReturnType<typeof createHash>; hashedTo: number; inOrder: boolean; contig: number; done: Set<number>; noted: number; note: Promise<unknown> }
 
 export class FileService {
   constructor(private o: LanOptions, private conn: (dev: string) => Conn | undefined) {}
@@ -42,7 +42,9 @@ export class FileService {
     const ans = safely(() => this.o.onFileOffer?.(c.peer!, meta) ?? null, null);
     const path = typeof ans === "string" ? ans : ans && typeof ans.path === "string" ? ans.path : null;
     if (!path) return reply(false, { code: "refused" });
-    const entry: Incoming = { conn: c, meta, path, part: path + ".part", side: path + ".part.json", fh: null, overwrite: typeof ans === "object" && !!ans?.overwrite, writes: new Set(), bad: false, hash: createHash("sha256"), hashedTo: 0, inOrder: true };
+    // 3.7: two transfers never share a path (they would write one .part over the other)
+    for (const r of this.incoming.values()) if (r.path === path) return reply(false, { code: "busy" });
+    const entry: Incoming = { conn: c, meta, path, part: path + ".part", side: path + ".part.json", fh: null, overwrite: typeof ans === "object" && !!ans?.overwrite, writes: new Set(), bad: false, hash: createHash("sha256"), hashedTo: 0, inOrder: true, contig: 0, done: new Set(), noted: 0, note: Promise.resolve() };
     this.incoming.set(key, entry); // the slot is taken before the first await, so two offers cannot race for it
     const refuse = (code: string) => Object.assign(new Error(code), { pv: code });
     try {
@@ -51,16 +53,22 @@ export class FileService {
       if (st && !entry.overwrite) throw refuse("exists");
       const pst = await lstat(entry.part).catch(() => null);
       if (pst && (pst.isSymbolicLink() || !pst.isFile())) throw refuse("bad_path");
-      // a part is resumed only when its note names this very file (SHA-256, size, chunk); anything else starts again
+      const sst = await lstat(entry.side).catch(() => null);
+      if (sst && (sst.isSymbolicLink() || !sst.isFile())) throw refuse("bad_path");
+      // a part is resumed only when its note names this very file (SHA-256, size, chunk), and only as far as the note
+      // says it is whole: 3.7 notes `contig`, the bytes from the start with no chunk missing (with sixteen chunks in flight
+      // a part could end past a hole, and resuming at its size skipped the hole; a note without it starts again)
       let have = 0;
-      if (pst) {
-        const s = await readFile(entry.side, "utf8").then((t) => JSON.parse(t) as Partial<FileMeta>, () => null);
-        if (s && s.sha256 === meta.sha256 && s.size === meta.size && s.chunk === meta.chunk) have = Math.min(Math.floor(pst.size / meta.chunk) * meta.chunk, meta.size);
+      if (pst && sst) {
+        const s = await readFile(entry.side, "utf8").then((t) => JSON.parse(t) as Partial<FileMeta> & { contig?: unknown }, () => null);
+        if (s && s.sha256 === meta.sha256 && s.size === meta.size && s.chunk === meta.chunk && Number.isSafeInteger(s.contig))
+          have = Math.min(Math.floor(Math.min(s.contig as number, pst.size) / meta.chunk) * meta.chunk, meta.size);
       }
       const fsx = await statfs(dirname(path)).catch(() => null);
       if (fsx && Number(fsx.bavail) * Number(fsx.bsize) < meta.size - have) throw refuse("no_space");
       const fh = await open(entry.part, pst ? "r+" : "w+");
-      try { await fh.truncate(have); await writeFile(entry.side, JSON.stringify({ sha256: meta.sha256, size: meta.size, chunk: meta.chunk })); }
+      entry.contig = entry.noted = have;
+      try { await fh.truncate(have); await writeFile(entry.side, this.noteOf(entry)); }
       catch (e) { await fh.close().catch(() => {}); throw e; }
       // the SHA-256 runs as the chunks come (they come in order on one connection), from the part already there
       const buf = Buffer.alloc(Math.min(have, 1024 * 1024));
@@ -105,13 +113,28 @@ export class FileService {
     const key = c.peer!.dev + "|" + id, r = this.incoming.get(key);
     if (!r || r.conn !== c || !r.fh) return;
     const at = i * r.meta.chunk;
-    if (at + data.length > r.meta.size || data.length > r.meta.chunk) { this.incoming.delete(key); void r.fh.close().catch(() => {}); return; }
+    if (at + data.length > r.meta.size || data.length > r.meta.chunk) { this.incoming.delete(key); void this.park(r); return; }
     if (r.inOrder && at === r.hashedTo) { r.hash.update(data); r.hashedTo += data.length; } else r.inOrder = false;
     const p: Promise<void> = r.fh.write(data, 0, data.length, at).then(
-      () => { c.send({ t: "fileAck", id, i }); },
+      () => {
+        // the whole prefix moves on only over chunks that are written; every 64 MB of it the note on disk follows
+        r.done.add(at);
+        while (r.done.has(r.contig)) { r.done.delete(r.contig); r.contig = Math.min(r.contig + r.meta.chunk, r.meta.size); }
+        if (r.contig - r.noted >= 64 * 1024 * 1024) this.writeNote(r);
+        c.send({ t: "fileAck", id, i });
+      },
       () => { r.bad = true; }, // a disk error: no ack (the sender stops), and the end check fails
     );
     r.writes.add(p); void p.finally(() => r.writes.delete(p));
+  }
+  private noteOf(r: Incoming) { return JSON.stringify({ sha256: r.meta.sha256, size: r.meta.size, chunk: r.meta.chunk, contig: r.contig }); }
+  /** The note beside the part, one write after another (never two at once). */
+  private writeNote(r: Incoming) { r.noted = r.contig; const text = this.noteOf(r); r.note = r.note.then(() => writeFile(r.side, text)).catch(() => {}); return r.note; }
+  /** A transfer that stops before its end: its writes finish, the part is cut to its whole prefix and the note says so. */
+  private async park(r: Incoming) {
+    await Promise.all([...r.writes]);
+    try { await r.fh?.truncate(r.contig); await this.writeNote(r); } catch { /* the next offer starts from the note */ }
+    await r.fh?.close().catch(() => {});
   }
   private waitFile(key: string, ms: number): Promise<FileWaitMsg | null> {
     return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
@@ -141,13 +164,15 @@ export class FileService {
       if (!r.ok) return done(false, r.code || "refused");
       const total = Math.ceil(size / chunk), from = Math.min(total, Math.floor((Number(r.have) || 0) / chunk)), win = Math.max(1, o.window ?? 16);
       let next = from, failed = false, sent = 0;
+      // 3.7: one chunk that fails stops the others at once (they waited for their own timeouts, 30 s each)
+      const fail = () => { if (failed) return; failed = true; const pre = dev + "|ack|" + id + "|"; for (const [k, w] of this.fileWaits) if (k.startsWith(pre)) { this.fileWaits.delete(k); w(null); } };
       const one = async (i: number) => {
         const data = Buffer.alloc(Math.min(chunk, size - i * chunk));
         const { bytesRead } = await fh.read(data, 0, data.length, i * chunk);
-        if (bytesRead !== data.length) { failed = true; return; } // the file changed under us
+        if (bytesRead !== data.length) { fail(); return; } // the file changed under us
         const ack = this.waitFile(dev + "|ack|" + id + "|" + i, timeout);
         c.sendFileChunk(id, i, data);
-        if (!(await ack)) { failed = true; return; }
+        if (!(await ack)) { fail(); return; }
         sent += data.length;
         await c.drained();
       };
@@ -161,7 +186,7 @@ export class FileService {
   }
   /** A connection ended: its incoming files close (their parts stay for a resume); when the peer is gone, every wait on it is answered now. */
   connEnded(c: Conn, peerGone: boolean) {
-    for (const [k, r] of this.incoming) if (r.conn === c) { void r.fh?.close().catch(() => {}); this.incoming.delete(k); }
+    for (const [k, r] of this.incoming) if (r.conn === c) { this.incoming.delete(k); void this.park(r); }
     if (peerGone && c.peer) { const pre = c.peer.dev + "|"; for (const [k, w] of this.fileWaits) if (k.startsWith(pre)) { this.fileWaits.delete(k); w(null); } }
   }
 }

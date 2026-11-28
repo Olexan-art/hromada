@@ -5,6 +5,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { b64url, concat, fromB64url, fromUtf8, utf8 } from "./util.js";
+import { createCipheriv, createDecipheriv } from "node:crypto";
 import { NoiseXX } from "./noise.js";
 import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
@@ -16,6 +17,9 @@ import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_C
 export interface Wire {
   write(b: Uint8Array): unknown;
   destroy(): unknown;
+  /** 3.7: read backpressure, when the transport has it (a TCP socket and a Hyperswarm stream do) */
+  pause?(): unknown;
+  resume?(): unknown;
   on(ev: "data", f: (d: Buffer) => void): unknown;
   on(ev: "close" | "error" | "drain", f: (e?: unknown) => void): unknown;
   setNoDelay?(v: boolean): unknown;
@@ -27,9 +31,13 @@ export interface CrawlCopy { crawlId: number; origin: string; queue: { url: stri
 export type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "fileOffer"; f: FileMeta } | { t: "fileReply"; id: number; ok: boolean; have?: number; code?: string } | { t: "fileAck"; id: number; i: number } | { t: "fileEnd"; id: number } | { t: "fileDone"; id: number; ok: boolean } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
 
 /** 3.6: what the node gives a connection beyond the basics. */
+/** aead2's nonce: 4 zero bytes, then the frame counter (big-endian), as the 24-byte one ends with it. */
+const nonce12 = (n: bigint) => { const b = Buffer.alloc(12); b.writeBigUInt64BE(n, 4); return b; };
+
 export interface ConnExtras {
   custom?: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
   maxFrame?: number; msgsPerSec?: number; burst?: number; privateHello?: boolean;
+  isRevoked?: (peer: PeerInfo) => boolean;
 }
 
 export class Conn {
@@ -99,12 +107,27 @@ export class Conn {
   /** 3.6: this side opened with a private hello (no credential in the clear); `privateFlow`: this connection runs one. */
   private myPrivate: boolean;
   private privateFlow = false;
+  private isRevoked?: (peer: PeerInfo) => boolean;
+  /** 3.7: the peer's credential expiry (ms): checked with every heartbeat, not only at the handshake. */
+  private peerExp = Infinity;
+  /** 3.7 (aead2, both said it): frames sealed with node:crypto's ChaCha20-Poly1305 (12-byte nonce from the counter). */
+  private native = false;
+  private paused = false;
+  /**
+   * 3.7: one key that both sides compute the same for this connection (their two challenges, sorted): when two
+   * connections to one peer open at once, both sides keep the one with the smaller key and close the other.
+   */
+  get tieKey(): string {
+    const a = Buffer.from(this.ch).toString("hex"), b = Buffer.from(this.peerHello?.ch ?? this.peerCh).toString("hex");
+    return a < b ? a + b : b + a;
+  }
   private gotHello = false;
   constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = [], private tm: Timings = timingsOf(), x: ConnExtras = {}) {
     this.custom = x.custom ?? (() => undefined);
     this.maxFrame = x.maxFrame ?? MAX_FRAME;
     this.rate = x.msgsPerSec ?? 2000; this.burst = x.burst ?? 4000; this.tokens = this.burst;
     this.myPrivate = !!x.privateHello && mine.includes("hs2");
+    this.isRevoked = x.isRevoked;
     sock.setNoDelay?.(true);
     this.hsTimer = setTimeout(() => this.end("timeout"), HANDSHAKE_MS);
     sock.on("data", (d) => this.data(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
@@ -137,7 +160,23 @@ export class Conn {
     this.rekeyIfDue();
     this.seal(utf8(JSON.stringify(m)));
   }
-  private seal(pt: Uint8Array) { this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(pt)); }
+  private seal(pt: Uint8Array) {
+    if (!this.native) return this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(pt));
+    const c = createCipheriv("chacha20-poly1305", this.sendKey!, nonce12(this.sendN++), { authTagLength: 16 });
+    this.frame(Buffer.concat([c.update(pt), c.final(), c.getAuthTag()]));
+  }
+  private unseal(f: Uint8Array): Uint8Array {
+    if (!this.native) return xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f);
+    if (f.length < 16) throw new Error("short frame");
+    const d = createDecipheriv("chacha20-poly1305", this.recvKey!, nonce12(this.recvN++), { authTagLength: 16 });
+    d.setAuthTag(f.subarray(f.length - 16));
+    return Buffer.concat([d.update(f.subarray(0, f.length - 16)), d.final()]);
+  }
+  /** Both sides decide from the hellos (confirmed under the key in hi) whether the frames are aead2. */
+  private keysReady(send: Uint8Array, recv: Uint8Array) {
+    this.sendKey = send; this.recvKey = recv;
+    this.native = this.peerX.includes("aead2") && this.mine.includes("aead2");
+  }
   /** A packed block as a binary frame: 0x01 | type 1 | crawl id u32 | batch u32 | codec u8 | payload (only to a bin1 peer). */
   sendBin(crawlId: number, batch: number, b: Block) {
     if (!this.sendKey || this.ended) return;
@@ -152,12 +191,15 @@ export class Conn {
     if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
     this.stat.rekeys++;
-    this.sendKey = hkdf(sha256, this.sendKey!, undefined, utf8(TAG + " rekey"), 32);
+    const old = this.sendKey!;
+    this.sendKey = hkdf(sha256, old, undefined, utf8(TAG + " rekey"), 32); old.fill(0); // 3.7: an old key does not stay in memory
     this.sendN = 0n; this.sendKeyAt = Date.now();
   }
 
   private data(d: Uint8Array) {
     this.parts.push(d); this.have += d.length;
+    // 3.7: a peer that sends faster than this side reads is held at the socket (32 MB waiting at most), not in memory
+    if (!this.paused && this.have > 32 * 1024 * 1024 && this.sock.pause) { this.paused = true; this.sock.pause(); }
     this.pump();
   }
   private pumping = false;
@@ -181,7 +223,10 @@ export class Conn {
         this.stat.rxFrames++; this.stat.rxBytes += 4 + len;
         this.handle(this.take(len));
       }
-    } catch { this.end("bad_frame"); } finally { this.pumping = false; }
+    } catch { this.end("bad_frame"); } finally {
+      this.pumping = false;
+      if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; this.sock.resume?.(); }
+    }
   }
   private peek(n: number): Uint8Array {
     if (this.parts[0].length >= n) return this.parts[0].subarray(0, n);
@@ -200,7 +245,7 @@ export class Conn {
     if (!this.gotHello) return this.hello(f);
     if (!this.proved) return this.noise ? this.noiseStep(f) : this.proof(f);
     let pt: Uint8Array, m: Msg;
-    try { pt = xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f); } catch { return this.end("bad_frame"); }
+    try { pt = this.unseal(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
     // 3.6: a flood of messages from a proved peer ends its connection
     const now = this.lastRx;
@@ -237,7 +282,8 @@ export class Conn {
     if (m.t === "rk") {
       this.stat.rekeys++;
       if (!this.ready || !this.proto.includes("rk1")) return this.end("bad_frame");
-      this.recvKey = hkdf(sha256, this.recvKey!, undefined, utf8(TAG + " rekey"), 32); this.recvN = 0n;
+      const old = this.recvKey!;
+      this.recvKey = hkdf(sha256, old, undefined, utf8(TAG + " rekey"), 32); this.recvN = 0n; old.fill(0);
       return;
     }
     if (!this.ready) {
@@ -254,7 +300,14 @@ export class Conn {
       if (this.need.some((x) => !this.proto.includes(x))) { this.ready = false; return this.end("old_peer"); }
       this.sendKeyAt = Date.now();
       clearTimeout(this.hsTimer);
-      this.beat = setInterval(() => { if (Date.now() - this.lastRx > this.tm.silentMs) this.end("timeout"); else this.send({ t: "ping" }); }, this.tm.pingMs);
+      if (this.isRevoked && this.peerHello && this.isRevoked(this.peerHello.peer)) { this.ready = false; return this.end("revoked"); }
+      this.beat = setInterval(() => {
+        if (Date.now() - this.lastRx > this.tm.silentMs) return this.end("timeout");
+        // 3.7: a credential that expired, or was revoked, during the connection ends it
+        if (this.now() >= this.peerExp) return this.end("expired");
+        if (this.peer && this.isRevoked) { let r = false; try { r = this.isRevoked(this.peer); } catch { r = false; } if (r) return this.end("revoked"); }
+        this.send({ t: "ping" });
+      }, this.tm.pingMs);
       this.peer = { ...this.peerHello!.peer, near: this.near };
       return this.onReady(this);
     }
@@ -276,7 +329,7 @@ export class Conn {
     if (eph.length !== 32 || ch.length !== 32) return this.end("bad_hello");
     this.peerX = xList(h.x);
     if (r.peer.dev === devOf(this.me)) return this.end("self");
-    this.peerHello = { eph, ch, devPub: r.devPub, peer: r.peer };
+    this.peerHello = { eph, ch, devPub: r.devPub, peer: r.peer }; this.peerExp = r.exp;
     // hs2 (both said it): the keys come from a Noise XX handshake whose prologue is both hellos, byte for byte - a hello
     // altered on the way breaks it - with the device keys as the static keys (X25519 forms of the credentials' Ed25519
     // keys); the side whose challenge sorts first starts. The proof and kdf2 below are the older peers' way.
@@ -322,7 +375,7 @@ export class Conn {
     const r = checkPeerCred(c.cred, c.csig, this.issuers, this.now());
     if ("code" in r) return r.code;
     if (r.peer.dev === devOf(this.me)) return "self";
-    this.peerHello = { eph: new Uint8Array(32), ch: this.peerCh, devPub: r.devPub, peer: r.peer };
+    this.peerHello = { eph: new Uint8Array(32), ch: this.peerCh, devPub: r.devPub, peer: r.peer }; this.peerExp = r.exp;
     return null;
   }
   private noise: NoiseXX | null = null;
@@ -339,7 +392,7 @@ export class Conn {
     if (!this.peerHello) return this.end("bad_cred");
     const expected = ed25519.utils.toMontgomery(this.peerHello!.devPub);
     if (Buffer.compare(Buffer.from(n.done.remoteStatic), Buffer.from(expected)) !== 0) return this.end("bad_proof");
-    this.sendKey = n.done.send; this.recvKey = n.done.recv;
+    this.keysReady(n.done.send, n.done.recv);
     this.noise = null;
     this.proved = true;
     this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])], x: [...this.mine] });
@@ -363,8 +416,7 @@ export class Conn {
       ? sha256(mineFirst ? concat(lo, hi, this.ch, ph.ch, myDev, ph.devPub) : concat(lo, hi, ph.ch, this.ch, ph.devPub, myDev))
       : sha256(concat(lo, hi));
     const keys = hkdf(sha256, shared, salt, utf8(TAG + (kdf2 ? " keys/2" : " keys")), 64);
-    this.sendKey = mineFirst ? keys.slice(0, 32) : keys.slice(32);
-    this.recvKey = mineFirst ? keys.slice(32) : keys.slice(0, 32);
+    this.keysReady(mineFirst ? keys.slice(0, 32) : keys.slice(32), mineFirst ? keys.slice(32) : keys.slice(0, 32));
     this.proved = true;
     // the last step: each side says so in the encrypted channel, so neither treats as open a connection the other refused
     this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])], x: [...this.mine] });

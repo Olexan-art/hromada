@@ -1,6 +1,6 @@
 {
   "name": "@gllmolfar/pvlink",
-  "version": "3.6.1",
+  "version": "3.7.0",
   "private": true,
   "type": "module",
   "description": "Peers find each other on the local network and on a public DHT, prove who they are with issuer-signed device credentials, and talk over an encrypted channel. No server of ours.",

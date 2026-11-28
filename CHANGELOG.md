@@ -3,6 +3,21 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.7.0 - 2026-11-28
+
+From an outside review, each finding with a test (`test/review.test.ts`):
+
+- `aead2`: frames sealed with node:crypto's ChaCha20-Poly1305 between current peers. 100 MB between two nodes in one
+  process: 132 MB/s (42 before), 111 MB/s over a 50 ms round trip.
+- Resume without holes: the note beside a part keeps `contig`, the bytes whole from its start, and a transfer that stops
+  cuts its part to it; resuming at the part's size could skip a hole left by chunks in flight.
+- Two transfers never share a path; a link at `.part.json` is refused; one failed chunk stops the other workers at once.
+- Read backpressure: past 32 MB waiting, the socket is paused.
+- Simultaneous open: both sides keep the connection with the smaller tie key instead of each closing a different one.
+- A credential is checked with every heartbeat: `exp` during the session, and `isRevoked(peer)` (new code `revoked`).
+- Announcements: the port checked (a bad one threw inside the UDP handler), at most 16 dials at once, 10 s each.
+- Old keys are zeroed after a rekey.
+
 ## 3.6.1 - 2026-11-28
 
 - `ph1`: a peer says it answers a private hello; `stats().noPrivateHello` counts open peers that do not (3.5 and older

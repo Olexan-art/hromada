@@ -95,6 +95,9 @@ Plaintext is either JSON (a message, section 6) or binary, starting with `0x01`:
 | 1, block | `0x01 | 1 | crawlId u32 | batch u32 | codec u8 | payload` | bin1 |
 | 2, file chunk | `0x01 | 2 | transfer id u32 | chunk index u32 | data` | file1 |
 
+**aead2 (3.7, both hellos list it):** the same keys and counters seal frames with ChaCha20-Poly1305 (RFC 8439, as node:crypto
+has it) and a 12-byte nonce, four zero bytes then the counter big-endian; the hi itself is the first frame sealed so.
+
 A binary frame before the connection is open ends it. A binary type this version does not know is ignored (3.1.1).
 
 ## 6. Messages
@@ -124,6 +127,10 @@ connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the
 | fileEnd | id | all chunks sent |
 | fileDone | id, ok | size and SHA-256 matched, the file is in place |
 
+Two connections to one peer (both dialled at once): both sides keep the one whose two challenges, sorted and joined, are
+the smaller, and close the other (`duplicate`). A credential is checked again with every heartbeat: past its `exp`, or
+revoked by the application (`isRevoked`), the connection ends (`expired`, `revoked`).
+
 A task is identified by the peer and its id together; a second task with an active id is answered `duplicate`.
 
 ## 7. Additions (caps in `x`)
@@ -136,6 +143,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | file1 | 3.1 | file transfer |
 | hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
 | ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
+| aead2 | 3.7 | frames sealed with ChaCha20-Poly1305 (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
 (`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.
@@ -144,14 +152,16 @@ An addition is used only when both sides list it. `requireProto` refuses a peer 
 
 The sender offers name, type, size, SHA-256 and chunk size. The receiver's application chooses the path or refuses.
 The file is written to `<path>.part`, with `<path>.part.json` naming which file the part belongs to; `have` in the reply
-is the length of a part of the same file, rounded down to whole chunks, and the sender starts there. Chunks go with a
+is how much of a part of the same file is whole from its start - the note's `contig`, kept as chunks are written and
+written again when a transfer stops (3.7: with sixteen chunks in flight a part could end past a hole) - rounded down to
+whole chunks, and the sender starts there. Chunks go with a
 window (16 by default), each acknowledged. After `fileEnd` the receiver checks size and SHA-256, renames the part to the
 path, and answers `fileDone`. A part that does not match is removed.
 
 ## 9. Refusal codes
 
 `bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
-`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages). None of them, and no event the library emits, carries an address.
+`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages), `revoked`. None of them, and no event the library emits, carries an address.
 
 ## 10. Known limits (to be addressed)
 

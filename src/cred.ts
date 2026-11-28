@@ -6,7 +6,7 @@ import type { LanCode, LanSelf, PeerInfo } from "./proto.js";
 
 // ---------- credentials ----------
 
-export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[], now: number): { peer: PeerInfo; devPub: Uint8Array } | { code: LanCode } {
+export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[], now: number): { peer: PeerInfo; devPub: Uint8Array; exp: number } | { code: LanCode } {
   let bytes: Uint8Array, sig: Uint8Array;
   try { bytes = fromB64url(cred); sig = fromB64url(csig); } catch { return { code: "bad_cred" }; }
   if (bytes.length > 8192) return { code: "bad_cred" };
@@ -21,7 +21,7 @@ export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[],
   if (!issuers.some((pub) => { try { return ed25519.verify(sig, bytes, pub); } catch { return false; } })) return { code: "bad_csig" };
   const exp = c.exp < 1e11 ? c.exp * 1000 : c.exp;
   if (exp <= now) return { code: "expired" };
-  return { peer: { dev: b64url(devPub), owner: c.owner, name: typeof c.name === "string" ? c.name.slice(0, 80) : "", ...(c.anon === true ? { anon: true } : {}) }, devPub };
+  return { peer: { dev: b64url(devPub), owner: c.owner, name: typeof c.name === "string" ? c.name.slice(0, 80) : "", ...(c.anon === true ? { anon: true } : {}) }, devPub, exp };
 }
 export const devOf = (s: LanSelf): string => { try { const c: unknown = JSON.parse(fromUtf8(fromB64url(s.cred))); return isObj(c) && typeof c.dev === "string" ? c.dev : ""; } catch { return ""; } };
 

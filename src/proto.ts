@@ -22,10 +22,11 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
  *  rk1  - keys renewed during a long connection
  *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
+ *  aead2 - frames sealed with ChaCha20-Poly1305 from node:crypto (12-byte nonce), many times faster than the JS XChaCha (3.7)
  *  ph1  - this side answers a private hello (3.6); counted in stats() to know when privateHello can be turned on
  *  hs2  - the keys from a Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256) bound to both hellos (3.5)
  */
-export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1"] as const;
+export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "aead2"] as const;
 /** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */
@@ -126,6 +127,8 @@ export interface LanOptions {
    * when every peer is 3.6 or later: an older peer cannot answer it. Pair it with `requireProto: ["hs2"]`.
    */
   privateHello?: boolean;
+  /** 3.7: a credential the application has revoked: refused at the handshake and checked again with every heartbeat (`revoked`). */
+  isRevoked?: (peer: PeerInfo) => boolean;
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }
@@ -146,5 +149,5 @@ export class PvlinkError extends Error {
 }
 
 /** Why a connection was refused or ended: codes only, never an address. */
-export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate";
+export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate" | "revoked";
 

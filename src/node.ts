@@ -87,7 +87,8 @@ export class PeerNode {
     const me = this.o.self();
     if (!isObj(parsed)) return;
     const a = parsed as { p?: unknown; v?: unknown; d?: unknown; port?: unknown };
-    if (!me || a.p !== "pv-lan" || a.v !== LAN_PROTO || typeof a.d !== "string" || !Number.isInteger(a.port)) return;
+    // 3.7: a port that is a port, and at most 16 dials at once (an announcement is unauthenticated: anyone can send one)
+    if (!me || a.p !== "pv-lan" || a.v !== LAN_PROTO || typeof a.d !== "string" || a.d.length > 64 || !Number.isInteger(a.port) || (a.port as number) < 1 || (a.port as number) > 65535 || this.dialing.size >= 16) return;
     const mine = devOf(me);
     if (a.d === mine || this.byDev.has(a.d) || this.dialing.has(a.d) || !(mine < a.d)) return;
     const d = a.d as string, port = a.port as number;
@@ -98,9 +99,13 @@ export class PeerNode {
   /** Connects to a computer by address (discovery and tests): resolves with the peer once both sides have proved themselves. */
   connect(host: string, port: number): Promise<PeerInfo | null> {
     return new Promise((resolve) => {
-      const s = net.connect({ host, port });
-      s.once("error", () => resolve(null));
-      s.once("connect", () => { const c = this.adopt(s, true); if (!c) return resolve(null); const ready = c.onReady; c.onReady = (x) => { ready(x); resolve(x.peer); }; const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); resolve(null); }; });
+      let s: net.Socket;
+      try { s = net.connect({ host, port }); } catch { return resolve(null); }
+      // 3.7: a dial that hangs gives up after 10 s
+      const t = setTimeout(() => { s.destroy(); resolve(null); }, 10_000);
+      s.once("error", () => { clearTimeout(t); resolve(null); });
+      s.once("connect", () => {
+        clearTimeout(t); const c = this.adopt(s, true); if (!c) return resolve(null); const ready = c.onReady; c.onReady = (x) => { ready(x); resolve(x.peer); }; const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); resolve(null); }; });
     });
   }
 
@@ -121,13 +126,19 @@ export class PeerNode {
     let counted = !!from;
     const release = () => { if (!counted) return; counted = false; const n = (this.pendingBy.get(from) ?? 1) - 1; if (n > 0) this.pendingBy.set(from, n); else this.pendingBy.delete(from); };
     const c = new Conn(s, me, this.o.issuers, this.now, this.o.blocks ?? null, this.o.protocol ?? PROTO_CAPS, this.o.requireProto ?? [], timingsOf(this.o.timings),
-      { custom: (t) => this.handlers.get(t)?.check, maxFrame: L.maxFrame, msgsPerSec: L.msgsPerSec, burst: L.burst, privateHello: this.o.privateHello });
+      { custom: (t) => this.handlers.get(t)?.check, maxFrame: L.maxFrame, msgsPerSec: L.msgsPerSec, burst: L.burst, privateHello: this.o.privateHello, isRevoked: this.o.isRevoked });
     c.near = near;
     this.conns.add(c);
     c.onReady = (x) => {
       release();
       const dev = x.peer!.dev;
-      if (this.byDev.get(dev)?.open) return x.end("duplicate");
+      const old = this.byDev.get(dev);
+      if (old?.open) {
+        // 3.7: two connections to one peer (both dialled at once): both sides keep the one with the smaller tie key, so
+        // they never each close a different one and lose both
+        if (old.tieKey <= x.tieKey) return x.end("duplicate");
+        this.byDev.delete(dev); old.end("duplicate");
+      }
       this.byDev.set(dev, x);
       if (x.proto.includes("kdf2")) this.opened.current++; else this.opened.legacy++;
       safely(() => this.o.onPeers?.(this.peers()), undefined);

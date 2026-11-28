@@ -53,7 +53,7 @@ test("an interrupted file resumes from its own part; a part of another file star
   const d = dir(); t.after(() => rmSync(d, { recursive: true, force: true }));
   const data = randomBytes(2 * 1024 * 1024), sha = createHash("sha256").update(data).digest("hex");
   writeFileSync(join(d, "big.bin"), data);
-  const note = (size: number, chunk: number, sha256: string) => JSON.stringify({ sha256, size, chunk });
+  const note = (size: number, chunk: number, sha256: string, contig = size) => JSON.stringify({ sha256, size, chunk, contig });
   // what an earlier try of this very file left: the part and its note
   writeFileSync(join(d, "in.bin.part"), data.subarray(0, 700 * 1024));
   writeFileSync(join(d, "in.bin.part.json"), note(data.length, 256 * 1024, sha));
