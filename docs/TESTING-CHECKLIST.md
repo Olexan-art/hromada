@@ -8,8 +8,8 @@ Report: OS and version, CPU, `node -v`, the step number, what you typed, what yo
 ## 0. Setup
 
 1. Install Node 22.15 or later (`node -v`). Nothing else.
-2. Get the packages the maintainer sends you (two `.tgz` files from `npm pack`, until they are on npm):
-   `mkdir try && cd try && npm init -y && npm i ./hromada-5.0.0.tgz ./recpack-1.10.0.tgz`
+2. Install both from npm:
+   `mkdir try && cd try && npm init -y && npm i hromada @hromada/recpack`
    - [ ] installs with no warnings about missing builds or native modules
 
 ## 1. hromada on one machine (two folders)
@@ -54,7 +54,7 @@ Report: OS and version, CPU, `node -v`, the step number, what you typed, what yo
 
 15. Save as `r.mjs` and run it:
     ```js
-    import { pack, unpack, packTable, unpackTable, archiveFile, extractFile } from "recpack";
+    import { pack, unpack, packTable, unpackTable, archiveFile, extractFile } from "@hromada/recpack";
     import { writeFileSync } from "node:fs";
     const recs = Array.from({ length: 5000 }, (_, i) => ({ id: i, url: `https://example.org/p/${i % 300}`, at: new Date(1e12 + i * 6e4).toISOString(), ok: i % 7 !== 0 }));
     const b = pack(recs);
