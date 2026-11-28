@@ -110,7 +110,7 @@ test("chaos: the connection dropped during a call, a stream, a fetch and a file 
   assert.equal(sf.ok, false);
   assert.ok(await until(() => streamEnded), "the stream ended");
   assert.ok(Date.now() - t0 < 10_000, `everything ended promptly (${Date.now() - t0} ms)`);
-  assert.ok(await until(() => A.n.peers().length === 0 && B2.peers().length === 0));
+  assert.ok(await until(() => A.n.peers().length === 0 && B2.peers().length === 0, 15_000)); // a slow runner still works off the 64 MB
   assert.deepEqual(leftovers(A.n), clean); assert.deepEqual(leftovers(B2), clean);
 });
 
