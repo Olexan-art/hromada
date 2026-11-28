@@ -1,6 +1,9 @@
 name: ci
-# GitHub is a backup of this repository: the tests run locally (npm test). Start this by hand when wanted.
+# Tests on Linux, macOS and Windows with Node 22 and 24: on every push to main, on every pull request, and by hand.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 jobs:
   test:

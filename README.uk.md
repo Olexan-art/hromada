@@ -15,9 +15,10 @@ relay), доводять, хто вони, і спілкуються з наск
 
 ```ts
 import { createMesh, joinMesh } from "hromada/mesh";
-const home = await createMesh({ dir: "./mesh", name: "laptop" });              // заснувати мережу (ключі створюються самі)
+const home = await createMesh({ dir: "./mesh-laptop", name: "laptop" });       // заснувати мережу (ключі створюються самі)
 const invite = home.createInvite();                                            // "hromada://..." один пристрій, 10 хвилин
-const gpu = await joinMesh(invite, { dir: "./mesh", name: "gpu", caps: ["gpu"] }); // на іншому комп'ютері
+const gpu = await joinMesh(invite, { dir: "./mesh-gpu", name: "gpu", caps: ["gpu"] }); // на іншому комп'ютері
+// (дві папки, щоб приклад працював як є на одній машині; на двох комп'ютерах кожен зазвичай тримає "./mesh")
 gpu.serve("infer", () => true, (from, body) => runModel(body));
 const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); // найменш зайнятий учасник з GPU; перемикання при збої
 ```

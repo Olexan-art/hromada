@@ -19,9 +19,10 @@ and talk end-to-end encrypted: calls, streams, files. No server of yours, no ope
 
 ```ts
 import { createMesh, joinMesh } from "hromada/mesh";
-const home = await createMesh({ dir: "./mesh", name: "laptop" });              // found a mesh (keys made for you)
+const home = await createMesh({ dir: "./mesh-laptop", name: "laptop" });       // found a mesh (keys made for you)
 const invite = home.createInvite();                                            // "hromada://..." one device, 10 minutes
-const gpu = await joinMesh(invite, { dir: "./mesh", name: "gpu", caps: ["gpu"] }); // on the other computer
+const gpu = await joinMesh(invite, { dir: "./mesh-gpu", name: "gpu", caps: ["gpu"] }); // on the other computer
+// (two folders, so this runs as it is on one machine; on two computers each usually keeps "./mesh")
 gpu.serve("infer", () => true, (from, body) => runModel(body));
 const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); // the least busy GPU member; failover
 ```
