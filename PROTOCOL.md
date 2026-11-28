@@ -9,9 +9,9 @@ it (section 7). Package versions and protocol versions are different numbers.
 **Relay (3.9).** Where neither the local network nor holepunching works, two nodes open TCP to a relay and send 64 hex
 characters - the room, hex SHA-256 of `"pvlink-relay" 0x00 dev_lo 0x00 dev_hi 0x00 secret` (the two device ids sorted; hromada/mesh uses its secret) - and a newline; when the second
 client of a room comes, the relay sends both `OK\n` (4.0.1) and joins them byte for byte; each starts its handshake
-only after OK. A relay started with a token (5.3.3) takes only the line `room SP proof LF`, where proof is
+only after OK. A relay started with a token (5.4) takes only the line `room SP proof LF`, where proof is
 HMAC-SHA256(token, room) as 64 lowercase hex (the token itself never travels); a relay without a token takes both lines.
-An invite carries the token as `host:port#token` (16-128 of A-Z a-z 0-9 _ -); hromada before 5.3.3 cannot read such an invite.
+An invite carries the token as `host:port#token` (16-128 of A-Z a-z 0-9 _ -); hromada before 5.4 cannot read such an invite.
 
 A connection is any ordered, reliable byte stream (`Wire`): a TCP socket on the local network, or a Hyperswarm stream
 (Noise-encrypted by Hyperswarm itself; hromada adds its own layer on top regardless).

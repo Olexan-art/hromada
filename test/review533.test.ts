@@ -1,4 +1,4 @@
-// 5.3.3: joins that lose the founder's answer, Windows renames, callAny without a retry after a timeout, the README.
+// 5.4: joins that lose the founder's answer, Windows renames, callAny without a retry after a timeout, the README.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";

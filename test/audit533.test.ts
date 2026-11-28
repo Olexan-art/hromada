@@ -1,4 +1,4 @@
-// 5.3.3: drop's bounded write queue, one finish per transfer, no rename through a link; the rate limit on a monotonic
+// 5.4: drop's bounded write queue, one finish per transfer, no rename through a link; the rate limit on a monotonic
 // clock; one GCM key never past its volume; relays with a token; the command line read once.
 import { test } from "node:test";
 import assert from "node:assert/strict";

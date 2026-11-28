@@ -1,4 +1,4 @@
-// hromada: the command line, read once (5.3.3). `--name value` and `--name=value`; a flag that takes a value and has
+// hromada: the command line, read once (5.4). `--name value` and `--name=value`; a flag that takes a value and has
 // none is an error (before, `--relay --dht` read "--dht" as the relay); host:port and ports are checked; a flag the
 // command does not know is reported (and ignored, as before).
 

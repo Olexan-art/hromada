@@ -205,6 +205,7 @@ export const ERROR_HINTS: Readonly<Record<string, string>> = {
   too_large: "Larger than the receiver takes (maxBytes / maxFileBytes).",
   missing: "Not every chunk arrived (the stream was cut). Send it again: only what is missing travels.",
   bad_psk: "The peer uses a pre-shared key this node does not know: it belongs to another mesh, or its invite is used or expired.",
+  key_limit: "The connection sealed 16 GiB under one key and the peer cannot change keys (no rk1: an old version): it ends and reconnects. Update the peer.",
   bad_name: "Names are letters, digits, dot, dash and underscore (40 at most).",
   bad_type: "Message types, methods and stream kinds are lower case letters, digits and dashes (2-41).",
   taken: "That name is already in use here. Pick another.",

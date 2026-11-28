@@ -110,7 +110,7 @@ test("signed revocations travel member to member: a member that never meets the 
   assert.ok(await D.node.connect("127.0.0.1", B.port));
   assert.ok(await until(() => st(D).revoked.includes(X.dev), 15_000), "D learned the founder's signed list from B");
   await X.node.connect("127.0.0.1", D.port);
-  // 5.3.3: waited for, not slept on (a loaded machine was still in the handshake after 300 ms)
+  // 5.4: waited for, not slept on (a loaded machine was still in the handshake after 300 ms)
   assert.ok(await until(() => D.node.refused.includes("revoked"), 15_000), `D refused: ${D.node.refused.join()}`);
   assert.equal(D.node.peers().some((p) => p.dev === X.dev), false, "and refuses the revoked device");
   // a list a member signed itself is not taken

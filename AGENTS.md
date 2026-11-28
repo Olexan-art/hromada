@@ -35,8 +35,9 @@ const changes = await m.call("nas", "get-changes", { since: lastSync }, { timeou
 `npx hromada join <invite> --name laptop` on the laptop; in the laptop's MCP client config: command `npx`, args
 `["hromada", "mcp", "bridge", "--server", "tools"]`. In code: `exposeMcp(mesh, { as, cmd, allow })`, `bridgeMcp(mesh, { server })`.
 
-**A call that must not run twice** (a payment, a write, a message): `callAny(sel, method, body, { retryOnTimeout: false })` -
-by default a timed-out call is tried on the next member, and the first may still have run it.
+**A call that must not run twice** (a payment, a write, a message): `callAny(sel, method, body, { retryOnTimeout: false, retryOnGone: false })` -
+by default a call that timed out or lost its connection is tried on the next member, and the first may still have run
+it. Even with both off nothing is exactly once: give the call an idempotency key the handler checks, or `call()` one device.
 
 **Work queue over several GPUs:** each worker `joinMesh(..., { caps: ["gpu"] })` and `serve("infer", ...)`; the caller
 `await mesh.callAny({ cap: "gpu" }, "infer", job, { timeoutMs: 120_000 })` - least busy first, next one on failure.

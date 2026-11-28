@@ -22,13 +22,13 @@ import { runTop } from "./top.js";
 const say = (s: string) => process.stderr.write(s + "\n");
 // "hromada mcp expose" and "hromada mcp bridge": the word mcp is dropped ("expose" and "bridge" alone work too)
 const raw = process.argv.slice(2);
-// 5.3.3: the arguments are read once (args.ts): --flag value or --flag=value, a missing value is an error
+// 5.4: the arguments are read once (args.ts): --flag value or --flag=value, a missing value is an error
 let args: ReturnType<typeof parseArgs>;
 try { args = parseArgs(raw[0] === "mcp" ? raw.slice(1) : raw); } catch (e) { say(`hromada: ${(e as Error).message}`); process.exit(1); }
 const argv = args.positional, cmd = argv[0] ?? (args.switches.has("version") ? "--version" : "help");
 const flag = (n: string): string | undefined => args.values.get(n);
 const has = (n: string) => args.switches.has(n);
-// 5.3.3: a relay's token from --relay-token (or --token for `relay`), else HROMADA_RELAY_TOKEN - the environment keeps it off
+// 5.4: a relay's token from --relay-token (or --token for `relay`), else HROMADA_RELAY_TOKEN - the environment keeps it off
 // the process list
 const relayToken = () => flag("relay-token") ?? process.env.HROMADA_RELAY_TOKEN;
 

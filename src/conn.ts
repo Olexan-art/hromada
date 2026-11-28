@@ -117,7 +117,7 @@ export class Conn {
   private ended = false;
   private hsTimer: ReturnType<typeof setTimeout>;
   /** 0.4.17: a computer whose lid closed sends nothing and says nothing; 45 s of silence ends the connection. */
-  private lastRx = Date.now();
+  private lastRx = performance.now(); // 5.4: monotonic, as every wait measured here
   private beat: ReturnType<typeof setInterval> | null = null;
   onReady: (c: Conn) => void = () => {};
   onMsg: (c: Conn, m: Msg) => void = () => {};
@@ -126,7 +126,7 @@ export class Conn {
   private custom: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
   private maxFrame: number;
   /** 3.6: messages a second, a token bucket: `burst` at once, refilled at `rate` a second; past it the connection ends. */
-  private rate: number; private tokens: number; private burst: number; private tokensAt = performance.now(); // 5.3.3: monotonic (a clock set back by NTP stopped the refill)
+  private rate: number; private tokens: number; private burst: number; private tokensAt = performance.now(); // 5.4: monotonic (a clock set back by NTP stopped the refill)
   /** 3.6: this side opened with a private hello (no credential in the clear); `privateFlow`: this connection runs one. */
   private myPrivate: boolean;
   private privateFlow = false;
@@ -187,7 +187,7 @@ export class Conn {
   }
   private sentUnderKey = 0;
   /**
-   * 5.3.3: the most bytes sealed under one send key (16 GiB). With rk1 the key changes before it; a peer without rk1
+   * 5.4: the most bytes sealed under one send key (16 GiB). With rk1 the key changes before it; a peer without rk1
    * cannot change it, so the connection ends ("key_limit") instead of going on under one AES-GCM key. Tests lower it.
    */
   static KEY_VOLUME = 16 * 1024 ** 3;
@@ -240,12 +240,12 @@ export class Conn {
   private rekeyIfDue() {
     if (!this.ready || !this.proto.includes("rk1")) return;
     // 3.8: also after 16 GiB under one key (AES-GCM's safe volume is far above it; at 500 MB/s five minutes is 150 GB)
-    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < Conn.KEY_VOLUME - 1024 * 1024) return;
+    if (this.sendN < this.tm.rekeyFrames && performance.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < Conn.KEY_VOLUME - 1024 * 1024) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
     this.stat.rekeys++;
     const old = this.sendKey!;
     this.sendKey = hkdf(sha256, old, undefined, utf8(TAG + " rekey"), 32); old.fill(0); // 3.7: an old key does not stay in memory
-    this.sendN = 0n; this.sendKeyAt = Date.now(); this.sentUnderKey = 0;
+    this.sendN = 0n; this.sendKeyAt = performance.now(); this.sentUnderKey = 0;
   }
 
   private data(d: Uint8Array) {
@@ -303,7 +303,7 @@ export class Conn {
     if (!this.proved) return this.pskTry ? this.pskFirst(f) : this.noise ? this.noiseStep(f) : this.proof(f);
     let pt: Uint8Array, m: Msg;
     try { pt = this.unseal(f); } catch { return this.end("bad_frame"); }
-    this.lastRx = Date.now();
+    this.lastRx = performance.now();
     // 3.6: a flood of messages from a proved peer ends its connection
     const now = performance.now();
     this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
@@ -357,14 +357,14 @@ export class Conn {
       // 3.0: what both sides add (a peer that said nothing gets the 1.x protocol)
       this.proto = this.mine.filter((x) => saidX.includes(x));
       if (this.need.some((x) => !this.proto.includes(x))) { this.ready = false; return this.end("old_peer"); }
-      this.sendKeyAt = Date.now();
+      this.sendKeyAt = performance.now();
       clearTimeout(this.hsTimer);
       if (this.isRevoked && this.peerHello && this.isRevoked(this.peerHello.peer)) { this.ready = false; return this.end("revoked"); }
-      let lastTick = Date.now();
+      let lastTick = performance.now();
       this.beat = setInterval(() => {
         // 4.1: a gap of more than two beats means this computer slept (a closed lid): the peer gets five seconds to answer a
         // ping before the silence counts, instead of being dropped on the first tick after waking
-        const now = Date.now();
+        const now = performance.now();
         if (now - lastTick > 2 * this.tm.pingMs) this.lastRx = Math.max(this.lastRx, now - this.tm.silentMs + 5000);
         lastTick = now;
         if (now - this.lastRx > this.tm.silentMs) return this.end("timeout");

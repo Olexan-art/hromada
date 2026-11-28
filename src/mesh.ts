@@ -51,7 +51,7 @@ export interface MeshOptions {
   /** LAN discovery's UDP port; 0 turns it off. */
   discoveryPort?: number;
   /** A hromada relay both sides can reach (see hromada/relay): members that cannot reach each other meet there. */
-  relay?: { host: string; port: number; /** 5.3.3: the relay's token (see hromada/relay); it goes into invites too */ token?: string };
+  relay?: { host: string; port: number; /** 5.4: the relay's token (see hromada/relay); it goes into invites too */ token?: string };
   /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
   dht?: boolean | SwarmOptions;
   /** How long a credential issued to a member lasts (365 days). */
@@ -151,7 +151,7 @@ function guestCred(seed: Uint8Array, exp: number) {
 
 function encodeInvite(x: Invite): string {
   const ip4 = x.addrs.map((a) => { const [h, p] = a.split(":"); return [...h!.split(".").map(Number), Number(p) >> 8, Number(p) & 255]; }).slice(0, 8);
-  // 5.3.3: host:port#token for a relay with a token (an older hromada cannot read such an invite)
+  // 5.4: host:port#token for a relay with a token (an older hromada cannot read such an invite)
   const relay = x.relay ? utf8(`${x.relay.host}:${x.relay.port}${x.relay.token ? "#" + x.relay.token : ""}`) : new Uint8Array(0);
   if (relay.length > 255) throw new RangeError("the relay's address and token are too long for an invite");
   const out = new Uint8Array(1 + 32 + 32 + 32 + 64 + 4 + 1 + ip4.length * 6 + 1 + relay.length);
@@ -206,7 +206,7 @@ function load(dir: string): MeshState | null {
   return s as unknown as MeshState;
 }
 /**
- * 5.3.3: a rename tried again (5 times, 20 ms apart) when Windows answers EPERM, EBUSY or EACCES - another process (an
+ * 5.4: a rename tried again (5 times, 20 ms apart) when Windows answers EPERM, EBUSY or EACCES - another process (an
  * antivirus, a reader) holding mesh.json for a moment. persist() swallowed the error and the state stayed in memory only.
  * @internal exported for the tests
  */
@@ -315,12 +315,14 @@ export class Mesh {
   private quit = new AbortController();
   private used = new Set<string>();
   /**
-   * 5.3.3: guests enrolled in the last minute, with what they were given. Their connection is not cut by the heartbeat's
+   * 5.4: guests enrolled in the last minute, with what they were given. Their connection is not cut by the heartbeat's
    * revocation check while the answer is still on its way (on Windows the reset dropped an answer not yet read: the joiner
    * saw "gone" and the invite was spent), and the same guest asking again for the same key gets the same answer.
    */
-  private enrolled = new Map<string, { dev: string; at: number; answer: Record<string, unknown> }>();
+  private enrolled = new Map<string, { dev: string; at: number; answer: Record<string, unknown>; /** 5.4: the invite's pre-shared key: the guest comes back with it under hideIdentity */ psk?: string }>();
   private recentlyEnrolled(guest: string) { const e = this.enrolled.get(guest); return !!e && Date.now() - e.at < 60_000; }
+  /** 5.4: the guests enrolled in the last minute (they may come back for an answer they did not get). */
+  private freshEnrolled() { return [...this.enrolled].filter(([g]) => this.recentlyEnrolled(g)); }
   private tick: ReturnType<typeof setInterval> | null = null;
   private self: LanSelf;
 
@@ -334,7 +336,7 @@ export class Mesh {
       // 5.2: the private hello by default: the credential never travels in the clear (peers from 3.6 on answer it)
       privateHello: true,
       // 5.1 (hideIdentity): hs3 with the mesh's key, and the keys of the invites still open (their guests join with them)
-      ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => { this.syncForKeys(); return [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!))]; }, required: true } } : {}),
+      ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => { this.syncForKeys(); return [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!)), ...this.freshEnrolled().filter(([, e]) => e.psk).map(([, e]) => fromB64url(e.psk!))]; }, required: true } } : {}),
       ...o.node,
       self: () => this.self,
       issuers: st.issuers.map(fromB64url),
@@ -494,7 +496,7 @@ export class Mesh {
   }
 
   private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
-    // 5.3.3: the same guest, the same key, within the minute: the answer it may not have received, again
+    // 5.4: the same guest, the same key, within the minute: the answer it may not have received, again
     const again = p.name === INVITE_NAME ? this.enrolled.get(p.dev) : undefined;
     if (again && this.recentlyEnrolled(p.dev)) { if (again.dev !== b.dev) throw new HromadaError("refused"); return again.answer; }
     const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
@@ -522,7 +524,7 @@ export class Mesh {
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
     const answer = { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
     for (const [g, e] of this.enrolled) if (Date.now() - e.at >= 60_000) this.enrolled.delete(g);
-    this.enrolled.set(inv.dev, { dev: b.dev, at: Date.now(), answer });
+    this.enrolled.set(inv.dev, { dev: b.dev, at: Date.now(), answer, ...(inv.psk ? { psk: inv.psk } : {}) });
     return answer;
   }
 
@@ -668,7 +670,11 @@ export class Mesh {
 
   // ---------- the relay: a room for every member met and not connected ----------
 
-  private lobbyAll() { for (const dev of Object.keys(this.st.known)) this.lobby(dev, this.st.secret); }
+  private lobbyAll() {
+    for (const dev of Object.keys(this.st.known)) this.lobby(dev, this.st.secret);
+    // 5.4: a guest enrolled in the last minute may come back through the relay for the answer it lost
+    for (const [g] of this.freshEnrolled()) this.lobby(g, "");
+  }
 
   private lobby(dev: string, secret: string) {
     const r = this.o.relay;
@@ -677,7 +683,7 @@ export class Mesh {
     void (async () => {
       let wait = 1000;
       try {
-        while (this.alive && !this.node.peers().some((p) => p.dev === dev) && (secret ? this.st.known[dev] !== undefined : !!this.pendingInvite(dev))) {
+        while (this.alive && !this.node.peers().some((p) => p.dev === dev) && (secret ? this.st.known[dev] !== undefined : !!this.pendingInvite(dev) || this.recentlyEnrolled(dev))) {
           const t0 = Date.now();
           const got = await relayDial(this.node, r.host, r.port, relayRoom(this.dev, dev, secret), 65_000, { signal: this.quit.signal, ...(r.token ? { token: r.token } : {}) });
           if (got) break;
@@ -726,7 +732,7 @@ export class Mesh {
    * Calls any member that has `cap` (or the name `name`): the least busy first; when it goes, times out or has no such
    * method, the next one. Waits up to `waitMs` (5 s) for such a member to be connected. Rejects `no_peer` when none is.
    */
-  async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal; /** 5.3.3: try the next member after a timeout (true). A call that timed out may still have run on the member that did not answer in time - at least once, not exactly once: pass false for a call that must not run twice (a payment, a write, a message sent). */ retryOnTimeout?: boolean } = {}): Promise<unknown> {
+  async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal; /** 5.4: try the next member after a timeout (true). A call that timed out may still have run on the member that did not answer in time - at least once, not exactly once: pass false for a call that must not run twice (a payment, a write, a message sent). */ retryOnTimeout?: boolean; /** 5.4: try the next member when the connection to one drops during the call (true). The member may have run the call and dropped before its answer came: pass false, with retryOnTimeout false, for no second member once a request went out. Neither makes a call exactly once - only an idempotency key the application checks does (or call() to one device). */ retryOnGone?: boolean } = {}): Promise<unknown> {
     const fits = (m: MeshMember) => (sel.cap === undefined || m.caps.includes(sel.cap)) && (sel.name === undefined || m.credName === sel.name || m.dev === sel.name);
     const tried = new Set<string>(), t0 = Date.now(), waitMs = o.waitMs ?? 5000;
     let last: unknown = null;
@@ -744,6 +750,7 @@ export class Mesh {
         const code = (e as { code?: string }).code;
         if (code !== "gone" && code !== "timeout" && code !== "no_method" && code !== "unsupported") throw e;
         if (code === "timeout" && o.retryOnTimeout === false) throw e;
+        if (code === "gone" && o.retryOnGone === false) throw e;
         last = e;
       }
     }
@@ -788,7 +795,7 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed));
     const extraSeeds = Array.from({ length: MESH_SLOTS - 1 }, () => ed25519.utils.randomSecretKey());
     const asked = memberName(o.name, os.hostname());
-    // 5.3.3: if the connection drops between the request and the answer, reach the founder again and ask again with the
+    // 5.4: if the connection drops between the request and the answer, reach the founder again and ask again with the
     // same key - the founder gives the same answer to the same guest and key for a minute
     const ask = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 });
     let r: Record<string, unknown>;

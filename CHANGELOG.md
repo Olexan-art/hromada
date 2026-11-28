@@ -3,8 +3,20 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.3.3 - unreleased
+## 5.4.0 - 2026-11-29
 
+- **A join that lost the founder's answer comes back under `hideIdentity` and through a relay too.** The founder keeps
+  the invite's pre-shared key for the minute after the enrolment (it was dropped with the invite, so the guest's second
+  connection was refused as `bad_psk`) and waits in the guest's relay room again in that minute (it left the room once
+  the invite was used, so a relay-only guest could not reach it).
+- `callAny({ retryOnGone: false })`: no second member when the connection to the first drops during the call (it may
+  have run the call and dropped before its answer). With `retryOnTimeout: false` too, no request goes to a second
+  member once one went out. Neither makes a call exactly once: only an idempotency key the application checks does, or
+  `call()` to one device.
+- `sendFile`: a receiver gone before it answers the offer is `gone`, not `timeout`.
+- Every wait a connection measures (silence, the sleep guard, the rekey interval, the rate limit) runs on a monotonic
+  clock: a wall clock moved by NTP, either way, neither ends a connection nor keeps a dead one.
+- `key_limit` has a hint in `ERROR_HINTS`.
 - **Joins that lost the founder's answer.** The founder marked the invite used while its answer was on the way, and
   the next heartbeat cut the guest's connection as revoked; on Windows the reset dropped the answer not yet read, the
   joiner saw `gone` and the invite was spent. Now a guest stays connected for a minute after its enrolment (it can
@@ -25,7 +37,7 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   without `rk1` the connection now ends (`key_limit`) instead of going on under the same AES-GCM key.
 - **Relays with a token**: `startRelay({ token })`, `hromada relay --token T`; members pass `relay: { host, port, token }`,
   `--relay-token T` or `HROMADA_RELAY_TOKEN`. A client proves the token with HMAC-SHA256(token, room); the token never
-  travels to the relay. Invites carry it (`host:port#token`; hromada before 5.3.3 cannot read such an invite). A relay
+  travels to the relay. Invites carry it (`host:port#token`; hromada before 5.4 cannot read such an invite). A relay
   without a token takes both lines, so nothing changes for existing relays and clients.
 - The command line is read once (`--flag value` or `--flag=value`): a flag that needs a value and has none is an error
   (`--relay --dht` took "--dht" as the relay), `host:port` and ports are checked, an unknown flag is reported.
