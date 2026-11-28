@@ -66,7 +66,40 @@ The framing costs 0.1 %: 1.000 bytes on the wire per byte of file.
 Blocks of pages, `sendBlocks` at 50 ms (`bench/transfer.ts`, 400 blocks, 12.4 MB): 4.0 MB/s with 8 in flight,
 15.2 MB/s with 32 (the default), 27 MB/s with 64.
 
-## Packed blocks
+## 3.1.1: a peer with a credential still cannot take a node down
+
+Nothing changes on the wire for an honest peer; 3.0 and 1.x peers connect as before.
+
+- **Every message is checked at the edge** (`checkMsg`, `MSG_CHECKS`): its type's fields, integers, lengths of lists and
+  strings. A known type with a body that does not fit ends the connection (`bad_frame`); an unknown type is ignored (a
+  newer peer's). Before, `{t: 5}` or `null` from any credentialed peer, anonymous installs included, threw inside the
+  socket handler and ended the process. App callbacks (`onTask`, `onPages`, `onKeep`, `onFileOffer`...) that throw
+  are caught too.
+- **No downgrade.** The additions a peer lists in its clear hello must be the ones it repeats in the encrypted `hi`; a
+  hello whose list was cut on the way (to talk both sides down to the 1.x keys) is refused (`bad_hello`).
+  `requireProto: ["kdf2", "rk1"]` refuses peers without them (`old_peer`), for when every peer is new enough.
+- **Files are written safely.** A file goes to `<path>.part` beside `<path>.part.json`, which names the file it belongs to
+  (SHA-256, size, chunk); only a part of the same file is resumed, and the part becomes `<path>` by rename once its size
+  and SHA-256 match. A part that does not match is removed, so the next try starts clean. An existing file is refused
+  (`exists`) unless `onFileOffer` answers `{ path, overwrite: true }`; a symbolic link is `bad_path`, a full disk
+  `no_space`, more than 4 files from one peer or 16 in all `busy` (`maxFilesPerPeer`, `maxFiles`). Every file system
+  error is an answer (`io`), not a crash.
+- **Nothing stops the event loop.** File reads, writes and checksums are asynchronous, the SHA-256 runs as chunks come
+  in order, and a connection does at most 8 ms of crypto work per turn of the event loop (a 1 MB frame takes about 8 ms to
+  encrypt in JS; sixteen at once held every timer, heartbeats included, for over 200 ms). Measured: 64 MB through sender
+  and receiver in one process, p99 event-loop delay under 150 ms (it was 227 ms).
+- **Nothing waits forever.** A task is known by its peer and its id together, and a second task with an active id is
+  answered `duplicate` instead of taking the first one's place. When a peer goes, every file and block waiting on it is
+  answered at once (it waited for its 30 s timeout).
+
+The price: 100 MB between two nodes in one process went at 42 MB/s (59 MB/s with the synchronous file code of 3.1.0);
+there both sides' encryption shares one thread. Between two computers each does only its own half.
+
+`test/p0.test.ts` holds one test per fix: garbage in every message type, a stripped hello, `requireProto`, existing
+files, links, a busy receiver, an empty file, a file of one chunk, a peer that goes mid-file, duplicate task ids, and the
+event loop's delay during a transfer.
+
+
 
 The protocol does not pack records itself. The app hands it a codec:
 

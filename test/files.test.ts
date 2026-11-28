@@ -2,10 +2,10 @@
 // sent in chunks with a window, resumed, checked whole.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { LanNode, safeName, type FileMeta, type LanOptions } from "../src/index.js";
 import { b64url } from "../src/util.js";
@@ -49,21 +49,37 @@ test("the receiver may refuse; a file over its limit is refused before a byte is
   assert.equal((await small.A.sendFile(small.dev, join(d, "a.bin"))).code, "too_large");
 });
 
-test("an interrupted file resumes where it ended; a partial file that is wrong is caught by the checksum", async (t) => {
+test("an interrupted file resumes from its own part; a part of another file starts again; a wrong part is caught and removed", async (t) => {
   const d = dir(); t.after(() => rmSync(d, { recursive: true, force: true }));
-  const data = randomBytes(2 * 1024 * 1024);
+  const data = randomBytes(2 * 1024 * 1024), sha = createHash("sha256").update(data).digest("hex");
   writeFileSync(join(d, "big.bin"), data);
-  writeFileSync(join(d, "in.bin"), data.subarray(0, 700 * 1024)); // what an earlier try left
+  const note = (size: number, chunk: number, sha256: string) => JSON.stringify({ sha256, size, chunk });
+  // what an earlier try of this very file left: the part and its note
+  writeFileSync(join(d, "in.bin.part"), data.subarray(0, 700 * 1024));
+  writeFileSync(join(d, "in.bin.part.json"), note(data.length, 256 * 1024, sha));
   const { A, dev } = await pair(t, { onFileOffer: () => join(d, "in.bin") });
   const r = await A.sendFile(dev, join(d, "big.bin"), { chunk: 256 * 1024 });
   assert.equal(r.ok, true);
   assert.equal(r.resumedFrom, 512 * 1024, "from the last whole chunk");
   assert.equal(r.bytes, data.length - 512 * 1024);
   assert.ok(readFileSync(join(d, "in.bin")).equals(data));
-  writeFileSync(join(d, "in2.bin"), randomBytes(512 * 1024)); // a partial file that is not this one
+  assert.deepEqual([existsSync(join(d, "in.bin.part")), existsSync(join(d, "in.bin.part.json"))], [false, false], "the part became the file");
+  // a part whose note names another file: not resumed, the whole file is sent
+  writeFileSync(join(d, "in2.bin.part"), randomBytes(512 * 1024));
+  writeFileSync(join(d, "in2.bin.part.json"), note(data.length, 256 * 1024, "0".repeat(64)));
   const p2 = await pair(t, { onFileOffer: () => join(d, "in2.bin") });
   const r2 = await p2.A.sendFile(p2.dev, join(d, "big.bin"), { chunk: 256 * 1024 });
-  assert.deepEqual([r2.ok, r2.code], [false, "checksum"]);
+  assert.deepEqual([r2.ok, r2.resumedFrom], [true, 0]);
+  assert.ok(readFileSync(join(d, "in2.bin")).equals(data));
+  // a part that claims to be this file but is not: the checksum catches it, the part goes, and the next try succeeds
+  writeFileSync(join(d, "in3.bin.part"), randomBytes(512 * 1024));
+  writeFileSync(join(d, "in3.bin.part.json"), note(data.length, 256 * 1024, sha));
+  const p3 = await pair(t, { onFileOffer: () => join(d, "in3.bin") });
+  const r3 = await p3.A.sendFile(p3.dev, join(d, "big.bin"), { chunk: 256 * 1024 });
+  assert.deepEqual([r3.ok, r3.code], [false, "checksum"]);
+  assert.equal(existsSync(join(d, "in3.bin.part")), false);
+  assert.equal(existsSync(join(d, "in3.bin")), false, "nothing claims to be the file");
+  assert.equal((await p3.A.sendFile(p3.dev, join(d, "big.bin"), { chunk: 256 * 1024 })).ok, true);
 });
 
 test("a 1.x peer does not take files: the sender is told so", async (t) => {
