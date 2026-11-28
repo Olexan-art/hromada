@@ -166,7 +166,7 @@ export class PeerNode {
   stats(): LanStats {
     const t = { ...this.totals }, open = [...this.byDev.values()].filter((c) => c.open);
     for (const c of this.conns) for (const k of Object.keys(t) as Array<keyof typeof t>) t[k] += c.stat[k];
-    return { peers: open.length, legacyPeers: open.filter((c) => !c.proto.includes("kdf2")).length, opened: { ...this.opened },
+    return { peers: open.length, legacyPeers: open.filter((c) => !c.proto.includes("kdf2")).length, noPrivateHello: open.filter((c) => !c.proto.includes("ph1")).length, opened: { ...this.opened },
       frames: { in: t.rxFrames, out: t.txFrames }, bytes: { in: t.rxBytes, out: t.txBytes }, rekeys: t.rekeys, refused: { ...this.refusedBy } };
   }
   /** pvlink 3.1: a file of any kind to a peer that takes files (file1); see FileService.sendFile. */

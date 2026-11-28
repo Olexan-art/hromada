@@ -135,6 +135,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | rk1 | 3.0 | rekey during a connection |
 | file1 | 3.1 | file transfer |
 | hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
+| ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions
 (`old_peer`). Reserved prefixes: `x-` for experiments, `gm-` for GLLmolfar's own.

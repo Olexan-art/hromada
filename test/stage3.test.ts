@@ -59,6 +59,18 @@ test("a private hello and a peer without hs2: refused as old_peer", async (t) =>
   assert.equal(A.peers().length, 0);
 });
 
+test("stats say how many peers cannot answer a private hello (the count that decides when to turn it on)", async (t) => {
+  const da = testDevice("a"), db = testDevice("b"), dc = testDevice("c");
+  const A = new LanNode({ self: () => da, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  const B = new LanNode({ self: () => db, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  const C = new LanNode({ self: () => dc, issuers: [ISSUER_PUB], discoveryPort: 0, protocol: ["kdf2", "bin1", "rk1", "file1", "hs2"] });
+  t.after(async () => { await A.stop(); await B.stop(); await C.stop(); });
+  const [w1, w2] = memoryPair(), [w3, w4] = memoryPair();
+  A.adopt(w1); B.adopt(w2); A.adopt(w3); C.adopt(w4);
+  assert.ok(await until(() => A.peers().length === 2));
+  assert.equal(A.stats().noPrivateHello, 1, "C speaks hs2 but not ph1 (a 3.5 peer)");
+});
+
 test("limits: unproved connections are capped (in all and per address); a flood of messages ends the connection", async (t) => {
   const db = testDevice("b");
   const B = new LanNode({ self: () => db, issuers: [ISSUER_PUB], discoveryPort: 0, limits: { maxPending: 3, perAddress: 2, msgsPerSec: 50, burst: 20 } });

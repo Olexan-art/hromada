@@ -22,9 +22,10 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  *  bin1 - packed blocks as binary frames (no base64, no JSON around them)
  *  rk1  - keys renewed during a long connection
  *  file1 - files of any kind (audio, video, documents) in chunks, resumable, checked whole at the end
+ *  ph1  - this side answers a private hello (3.6); counted in stats() to know when privateHello can be turned on
  *  hs2  - the keys from a Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256) bound to both hellos (3.5)
  */
-export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2"] as const;
+export const PROTO_CAPS = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1"] as const;
 /** pvlink 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */
@@ -60,6 +61,8 @@ export interface LanStats {
   peers: number;
   /** open connections to peers without kdf2 (the 1.x protocol), and every connection opened, by the same split */
   legacyPeers: number;
+  /** 3.6.1: open connections to peers that cannot answer a private hello (no ph1): privateHello waits until this is 0 */
+  noPrivateHello: number;
   opened: { current: number; legacy: number };
   frames: { in: number; out: number };
   bytes: { in: number; out: number };

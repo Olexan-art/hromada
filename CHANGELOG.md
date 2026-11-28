@@ -3,6 +3,11 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.6.1 - 2026-11-28
+
+- `ph1`: a peer says it answers a private hello; `stats().noPrivateHello` counts open peers that do not (3.5 and older
+  speak hs2 but cannot). `privateHello` is turned on when that count stays at 0.
+
 ## 3.6.0 - 2026-11-28
 
 - The crawl protocol is a layer: `PeerNode` (node.ts) is the core - discovery, connections, limits, files, application
