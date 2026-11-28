@@ -263,16 +263,21 @@ export class Conn {
       if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; this.sock.resume?.(); }
     }
   }
+  /** 4.2: the first unread chunk's index (a head that moves instead of shift(), which copies the whole queue each time). */
+  private ph = 0;
+  private headDone() { this.ph++; if (this.ph > 32 && this.ph * 2 > this.parts.length) { this.parts = this.parts.slice(this.ph); this.ph = 0; } }
   private peek(n: number): Uint8Array {
-    if (this.parts[0].length >= n) return this.parts[0].subarray(0, n);
+    const first = this.parts[this.ph]!;
+    if (first.length >= n) return first.subarray(0, n);
     const out = new Uint8Array(n); let o = 0;
-    for (const p of this.parts) { const k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (o === n) break; }
+    for (let j = this.ph; j < this.parts.length && o < n; j++) { const p = this.parts[j]!, k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; }
     return out;
   }
   private take(n: number): Uint8Array {
-    if (this.parts[0].length >= n) { const p = this.parts[0], out = p.subarray(0, n); if (p.length === n) this.parts.shift(); else this.parts[0] = p.subarray(n); this.have -= n; return out; }
+    const first = this.parts[this.ph]!;
+    if (first.length >= n) { const out = first.subarray(0, n); if (first.length === n) this.headDone(); else this.parts[this.ph] = first.subarray(n); this.have -= n; return out; }
     const out = new Uint8Array(n); let o = 0;
-    while (o < n) { const p = this.parts[0], k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (k === p.length) this.parts.shift(); else this.parts[0] = p.subarray(k); }
+    while (o < n) { const p = this.parts[this.ph]!, k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (k === p.length) this.headDone(); else this.parts[this.ph] = p.subarray(k); }
     this.have -= n; return out;
   }
 

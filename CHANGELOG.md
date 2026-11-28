@@ -3,6 +3,15 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 4.2.0 - 2026-11-28
+
+- The receive queue keeps an index of its first unread chunk instead of `shift()`, which copied the whole queue for every
+  frame taken; with many small TCP reads waiting (a slow reader behind a fast link) a frame cost O(queue). Same wire speed
+  on large blocks (606 MB/s).
+- Chaos tests: a proxy that cuts the byte stream into pieces of 1-7 bytes with jitter (handshake, calls, a stream and a
+  shared-file fetch arrive whole), and one that drops the connection during a call, a stream, a fetch and a file send -
+  each ends within the same moment, and no call, wait or stream is left behind on either side.
+
 ## 4.1.0 - 2026-11-28
 
 - Discovery: announcements also go to every real IPv4 subnet's broadcast address (with a VPN, Docker or WSL up, the limited
