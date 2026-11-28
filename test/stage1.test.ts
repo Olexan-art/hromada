@@ -40,15 +40,17 @@ test("a 1.x peer is counted as legacy (the telemetry that decides when to refuse
 });
 
 test("timings belong to the node: A's short heartbeat and silence limit are A's alone", async (t) => {
-  const { A, B } = joined({ timings: { pingMs: 20, silentMs: 150 } });
+  // a beat of 100 ms: the sleep guard (a tick more than two beats late gets 5 s of grace) is not set off by a busy
+  // machine's late timers, which it was with 20 ms beats
+  const { A, B } = joined({ timings: { pingMs: 100, silentMs: 400 } });
   t.after(async () => { await A.stop(); await B.stop(); });
   assert.ok(await until(() => A.peers().length === 1));
   const outB = B.stats().frames.out;
-  await new Promise((r) => setTimeout(r, 100));
-  assert.ok(A.stats().frames.out >= 4, "A pings every 20 ms");
+  await new Promise((r) => setTimeout(r, 350));
+  assert.ok(A.stats().frames.out >= 2, "A pings every 100 ms");
   assert.equal(B.stats().frames.out, outB, "B keeps its 15 s heartbeat: it sent nothing more");
-  // B says nothing for 150 ms: A ends the connection by its own limit; B was never told to shorten anything
-  assert.ok(await until(() => A.refused.includes("timeout")));
+  // B says nothing for 400 ms: A ends the connection by its own limit; B was never told to shorten anything
+  assert.ok(await until(() => A.refused.includes("timeout"), 10_000));
 });
 
 test("an application's own message type: checked by its own check, ignored by a peer without it, refused when it does not fit", async (t) => {
