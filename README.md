@@ -50,12 +50,14 @@ npx hromada drop receive --into ~/inbox          # on the receiving computer (ke
 npx hromada drop send ./video.mp4 --to nas         # again after an edit: only the changed chunks go
 ```
 
-No shared network? `npx hromada relay` on any server both reach, then `--relay host:41819` everywhere. `npx hromada
+No shared network? `npx hromada relay` on any server both reach, then `--relay host:41819` everywhere (a public relay:
+`relay --token T`, members `--relay-token T`, or `HROMADA_RELAY_TOKEN` on both sides). `npx hromada
 invite --qr` shows the invite as a QR code.
 
 The bridge runs where the client expects the server and carries its stdio over the mesh. It pins the device it first
 used (no other member that advertises `files` ever gets your session); the server gets PATH/HOME-like variables only
-(`--env KEY` passes more), so your API keys stay where they are. `--tools read_file,list_dir` exposes only those tools;
+(`--env KEY` passes more), so your API keys stay where they are. `--tools read_file,list_dir` exposes only those tools
+(it limits `tools/list` and `tools/call`; other MCP methods such as `resources/read` and `prompts/get` pass - limits for them are planned for 5.4);
 the bridge pins the server's tool definitions too (a changed description holds calls until `--accept-tools`), and
 every call is logged (`--audit calls.jsonl`). `npx hromada top` shows who
 is connected, how (LAN, direct, DHT, relay), the round trip and MB/s; the founder can revoke a member from there.
@@ -115,7 +117,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 109 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 117 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only

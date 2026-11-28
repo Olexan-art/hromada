@@ -64,13 +64,23 @@ export interface DropReceiveOptions {
   onFile?: (e: { name: string; from: string; ok: boolean; code?: string; size: number; chunks: number; reused: number }) => void;
 }
 
-interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }> }
+interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }>; /** 5.3.3: pvm-drop-done is under way */ finishing?: boolean }
+
+/**
+ * 5.3.3: chunks checked but not yet written to disk, per stream, at most this many bytes; past it the stream is closed
+ * and the transfer ends as "cut". A stream has no backpressure towards its sender, so a sender faster than the disk (or a
+ * hostile one) grew this queue without a limit.
+ */
+export const DROP_MAX_INFLIGHT = 16 * 1024 * 1024;
+
+/** 5.3.3: a path that is a symbolic link (a missing path is not). */
+async function isLink(p: string) { try { return (await lstat(p)).isSymbolicLink(); } catch { return false; } }
 
 /** A transfer quiet this long (no chunk, no answer) is dropped: its part removed, its slot freed. */
 export const DROP_IDLE_MS = 60_000;
 
 /** Takes files members drop on this device. Returns a function that stops taking them (transfers under way end). */
-export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the idle limit */ idleMs?: number }): () => void {
+export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the idle limit */ idleMs?: number; /** tests: DROP_MAX_INFLIGHT */ maxInFlight?: number }): () => void {
   const live = new Map<number, Incoming>();
   let nextId = 1, stopped = false;
   const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
@@ -136,7 +146,8 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
   });
 
   mesh.node.onStream("pvm-drop", (peer, s: PvStream) => {
-    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true);
+    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true), inFlight = 0;
+    const maxInFlight = o.maxInFlight ?? DROP_MAX_INFLIGHT;
     // 5.1: the header line comes within 10 s, or the stream is closed
     const headTimer = setTimeout(() => { if (!head) s.end(); }, 10_000); headTimer.unref?.();
     s.on("data", (d: Buffer) => {
@@ -157,8 +168,11 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
         if (buf.length < 8 + len) break;
         const data = Buffer.from(buf.subarray(8, 8 + len)); buf = buf.subarray(8 + len);
         if (createHash("sha256").update(data).digest("hex") !== x.chunks[idx]![1]) { s.end(); return; }
+        // 5.3.3: what waits for the disk is bounded
+        if (inFlight + len > maxInFlight) { s.end(); return; }
         x.need.delete(idx);
-        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } });
+        inFlight += len;
+        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } finally { inFlight -= len; } });
       }
     });
     s.on("end", () => {
@@ -174,6 +188,9 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
   mesh.serve("pvm-drop-done", (b) => typeof b === "object" && b !== null && Number.isSafeInteger((b as { id?: unknown }).id), async (member, body) => {
     const x = live.get((body as { id: number }).id);
     if (!x || x.dev !== member.dev) throw new HromadaError("refused");
+    // 5.3.3: one finish per transfer - set before the first await, so two calls with one id do not both close and rename
+    if (x.finishing) throw new HromadaError("busy");
+    x.finishing = true;
     x.last = Date.now();
     const fail = async (code: string) => { await abandon(x, code); return { ok: false, code }; };
     try {
@@ -187,7 +204,16 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
       const h = createHash("sha256");
       for await (const c of createReadStream(x.part)) h.update(c as Buffer);
       if (h.digest("hex") !== x.sha256 || (await stat(x.part)).size !== x.size) { await rm(x.part, { force: true }); report(x, false, "checksum"); return { ok: false, code: "checksum" }; }
-      await rename(x.part, x.path);
+      // 5.3.3: never through a symbolic link put at the file or at its part while the transfer ran (as files.ts)
+      if ((await isLink(x.path)) || (await isLink(x.part))) { await rm(x.part, { force: true }); report(x, false, "bad_path"); return { ok: false, code: "bad_path" }; }
+      // 5.3.3: tried again (5 x 20 ms) when Windows answers EPERM, EBUSY or EACCES (a scanner holding the new file a moment)
+      for (let i = 1; ; i++) {
+        try { await rename(x.part, x.path); break; } catch (e) {
+          const code = (e as { code?: string }).code;
+          if (i >= 5 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw e;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
       report(x, true);
       return { ok: true, reused: x.reused };
     } catch { live.set(x.id, x); return await fail("io"); }

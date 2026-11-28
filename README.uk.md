@@ -47,11 +47,11 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ```
 
 Немає спільної мережі? `npx hromada relay` на будь-якому сервері, до якого мають доступ обидва, потім `--relay host:41819`
-усюди. `npx hromada invite --qr` показує запрошення QR-кодом.
+усюди (публічний релей: `relay --token T`, учасники `--relay-token T` або `HROMADA_RELAY_TOKEN` з обох боків). `npx hromada invite --qr` показує запрошення QR-кодом.
 
 Міст закріплює пристрій, яким скористався вперше (інший учасник, що оголосить `files`, ніколи не отримає вашу сесію);
 сервер бачить лише змінні на кшталт PATH/HOME (`--env KEY` передає більше), тож ваші API-ключі лишаються на місці. `--tools read_file,list_dir` відкриває лише ці
-інструменти; міст закріплює й описи інструментів сервера (змінений опис блокує виклики до `--accept-tools`), а кожен
+інструменти (обмежує `tools/list` і `tools/call`; інші методи MCP, як-от `resources/read` і `prompts/get`, проходять - обмеження для них заплановані в 5.4); міст закріплює й описи інструментів сервера (змінений опис блокує виклики до `--accept-tools`), а кожен
 виклик потрапляє в журнал (`--audit calls.jsonl`).
 
 Міст (bridge) запускається там, де клієнт очікує сервер, і передає його stdio через мережу. `npx hromada top` показує,
@@ -114,7 +114,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 109 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 117 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`

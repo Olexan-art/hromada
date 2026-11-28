@@ -224,5 +224,5 @@ export const PvlinkError = HromadaError;
 export type PvlinkError = HromadaError;
 
 /** Why a connection was refused or ended: codes only, never an address. */
-export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate" | "revoked" | "bad_psk";
+export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate" | "revoked" | "bad_psk" | "key_limit";
 

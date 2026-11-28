@@ -16,14 +16,21 @@ import { createInviteOffline, createMesh, joinMesh, type MeshOptions } from "./m
 import { ERROR_HINTS } from "./proto.js";
 import { renderQr } from "./qr.js";
 import { startRelay } from "./relay.js";
+import { list, parseArgs, parseHostPort, parsePort } from "./args.js";
 import { runTop } from "./top.js";
 
 const say = (s: string) => process.stderr.write(s + "\n");
 // "hromada mcp expose" and "hromada mcp bridge": the word mcp is dropped ("expose" and "bridge" alone work too)
-const raw = process.argv.slice(2), argv = raw[0] === "mcp" ? raw.slice(1) : raw, cmd = argv[0] ?? "help";
-const flag = (n: string): string | undefined => { const i = argv.indexOf("--" + n); return i > 0 ? argv[i + 1] : undefined; };
-const has = (n: string) => argv.includes("--" + n);
-const hostPort = (s: string | undefined) => { if (!s) return undefined; const i = s.lastIndexOf(":"); return { host: s.slice(0, i), port: Number(s.slice(i + 1)) }; };
+const raw = process.argv.slice(2);
+// 5.3.3: the arguments are read once (args.ts): --flag value or --flag=value, a missing value is an error
+let args: ReturnType<typeof parseArgs>;
+try { args = parseArgs(raw[0] === "mcp" ? raw.slice(1) : raw); } catch (e) { say(`hromada: ${(e as Error).message}`); process.exit(1); }
+const argv = args.positional, cmd = argv[0] ?? (args.switches.has("version") ? "--version" : "help");
+const flag = (n: string): string | undefined => args.values.get(n);
+const has = (n: string) => args.switches.has(n);
+// 5.3.3: a relay's token from --relay-token (or --token for `relay`), else HROMADA_RELAY_TOKEN - the environment keeps it off
+// the process list
+const relayToken = () => flag("relay-token") ?? process.env.HROMADA_RELAY_TOKEN;
 
 const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no server and no open port
 
@@ -41,24 +48,30 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
   members                                  who is connected now
   top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
   revoke  <name|device>                    founder: a member that may not come back (all its identities)
-  relay   [--port 41819] [--host 0.0.0.0]  run a relay (on any server both sides reach; members pass --relay host:port)
+  relay   [--port 41819] [--host 0.0.0.0] [--token T]   run a relay (on any server both sides reach; members pass
+                                           --relay host:port, and --relay-token T when it has a token: a public relay
+                                           should; HROMADA_RELAY_TOKEN works for both instead of the flag)
   drop    send <file> --to <member>        send a file; only the chunks the other side does not have yet travel
   drop    receive [--into DIR]             take files members drop here (keeps running; --from a,b narrows who)
 
   --version                                print the version
 
-  every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P
+  every command: --dir D (default ~/.hromada)  --relay host:port [--relay-token T]  --dht  --port P
+                 (--flag VALUE or --flag=VALUE)
                  --hide-identity (with init: strangers who connect learn nothing; every member must run 5.1+)`;
 
 async function main() {
+  for (const u of args.unknown) say(`hromada: ${u} is not an option (ignored); hromada help lists them`);
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     const { createRequire } = await import("node:module");
     process.stdout.write((createRequire(import.meta.url)("../package.json") as { version: string }).version + "\n");
     return;
   }
   const dir = flag("dir") ?? join(os.homedir(), ".hromada");
-  const relay = hostPort(flag("relay"));
-  const base: MeshOptions = { dir, ...(has("hide-identity") ? { hideIdentity: true } : {}), ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };
+  const rv = flag("relay"), token = relayToken();
+  const relay = rv ? { ...parseHostPort(rv, "--relay"), ...(token ? { token } : {}) } : undefined;
+  const port = flag("port") !== undefined ? parsePort(flag("port")!, "--port", true) : undefined;
+  const base: MeshOptions = { dir, ...(has("hide-identity") ? { hideIdentity: true } : {}), ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(port !== undefined && cmd !== "relay" ? { port } : {}) };
   // 5.0: the commands that look or bridge take any free identity, so they run beside `expose` (which holds the main one)
   const side: MeshOptions = { ...base, slot: "auto" };
   switch (cmd) {
@@ -89,10 +102,9 @@ async function main() {
       const as = flag("as"), command = flag("cmd");
       if (!as || !command) throw new Error('expose --as NAME --cmd "COMMAND"');
       const m = await createMesh(base);
-      const allow = flag("allow")?.split(",").map((s) => s.trim()).filter(Boolean);
-      const envPass = flag("env")?.split(",").map((s) => s.trim()).filter(Boolean);
+      const allow = list(flag("allow")), envPass = list(flag("env"));
       // 5.3: the tools members may call, and a log of every call (who, which tool, let through or not)
-      const tools = flag("tools")?.split(",").map((s) => s.trim()).filter(Boolean), audit = flag("audit");
+      const tools = list(flag("tools")), audit = flag("audit");
       const onCall = (e: { member: string; dev: string; tool: string; allowed: boolean; args?: unknown }) => {
         const rec = { at: new Date().toISOString(), server: as, ...e };
         if (audit) { try { appendFileSync(audit, JSON.stringify(rec) + "\n", { mode: 0o600 }); } catch (x) { say(`audit log: ${(x as Error).message}`); } }
@@ -150,9 +162,9 @@ async function main() {
     }
     case "relay": {
       // 5.1: a relay in one line - for two members that cannot reach each other directly (no open port at home)
-      const port = Number(flag("port") ?? 41819), host = flag("host");
-      const r = await startRelay({ port, ...(host ? { host } : {}) });
-      say(`relay on port ${r.port}${host ? " (" + host + ")" : ""}: members pass --relay <this server's address>:${r.port}. It sees only encrypted bytes; Ctrl+C stops`);
+      const host = flag("host"), token = flag("token") ?? relayToken();
+      const r = await startRelay({ port: port ?? 41819, ...(host ? { host } : {}), ...(token ? { token } : {}) });
+      say(`relay on port ${r.port}${host ? " (" + host + ")" : ""}: members pass --relay <this server's address>:${r.port}${token ? " --relay-token <the token>" : ""}. It sees only encrypted bytes${token ? "" : "; anyone who finds it can use it (--token limits that)"}; Ctrl+C stops`);
       const stop = async () => { await r.close(); process.exit(0); };
       process.on("SIGINT", stop); process.on("SIGTERM", stop);
       return;
@@ -171,7 +183,7 @@ async function main() {
         return;
       }
       if (argv[1] === "receive") {
-        const into = flag("into") ?? join(os.homedir(), "hromada-drop"), from = flag("from")?.split(",").map((x) => x.trim()).filter(Boolean);
+        const into = flag("into") ?? join(os.homedir(), "hromada-drop"), from = list(flag("from"));
         const m = await createMesh(base);
         dropReceive(m, { into, ...(from ? { from } : {}), onFile: (e) => say(`${new Date().toISOString()} ${e.name} from ${e.from}: ${e.ok ? "ok" : "failed (" + e.code + ")"}, ${e.reused}/${e.chunks} chunks reused`) });
         say(`taking files into ${into}${from ? " from " + from.join(", ") : " from every member (--from narrows that)"}; Ctrl+C stops`);

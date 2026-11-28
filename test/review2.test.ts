@@ -103,16 +103,16 @@ test("signed revocations travel member to member: a member that never meets the 
   let D = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`] }), { dir: join(d, "d"), name: "d", ...fast });
   await D.stop(); // D is away while the founder revokes
   await A.revoke("stolen");
-  assert.ok(await until(() => st(B).revoked.includes(X.dev)), "B heard it from the founder");
+  assert.ok(await until(() => st(B).revoked.includes(X.dev), 15_000), "B heard it from the founder");
   await A.stop(); ms.splice(ms.indexOf(A), 1);
   // D comes back and meets only B
   D = await createMesh({ dir: join(d, "d"), ...fast }); ms.push(D);
   assert.ok(await D.node.connect("127.0.0.1", B.port));
-  assert.ok(await until(() => st(D).revoked.includes(X.dev)), "D learned the founder's signed list from B");
+  assert.ok(await until(() => st(D).revoked.includes(X.dev), 15_000), "D learned the founder's signed list from B");
   await X.node.connect("127.0.0.1", D.port);
-  await new Promise((r) => setTimeout(r, 300));
+  // 5.3.3: waited for, not slept on (a loaded machine was still in the handshake after 300 ms)
+  assert.ok(await until(() => D.node.refused.includes("revoked"), 15_000), `D refused: ${D.node.refused.join()}`);
   assert.equal(D.node.peers().some((p) => p.dev === X.dev), false, "and refuses the revoked device");
-  assert.ok(D.node.refused.includes("revoked"));
   // a list a member signed itself is not taken
   const fake = utf8(canonicalJson({ v: 1, mesh: D.id, seq: 99, revoked: [B.dev] }));
   const bSeed = Buffer.from((JSON.parse(readFileSync(join(d, "b", "mesh.json"), "utf8")) as { devSeed: string }).devSeed, "base64url");

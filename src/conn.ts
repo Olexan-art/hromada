@@ -126,7 +126,7 @@ export class Conn {
   private custom: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
   private maxFrame: number;
   /** 3.6: messages a second, a token bucket: `burst` at once, refilled at `rate` a second; past it the connection ends. */
-  private rate: number; private tokens: number; private burst: number; private tokensAt = Date.now();
+  private rate: number; private tokens: number; private burst: number; private tokensAt = performance.now(); // 5.3.3: monotonic (a clock set back by NTP stopped the refill)
   /** 3.6: this side opened with a private hello (no credential in the clear); `privateFlow`: this connection runs one. */
   private myPrivate: boolean;
   private privateFlow = false;
@@ -186,6 +186,11 @@ export class Conn {
     if (blocked) this.blocked = true;
   }
   private sentUnderKey = 0;
+  /**
+   * 5.3.3: the most bytes sealed under one send key (16 GiB). With rk1 the key changes before it; a peer without rk1
+   * cannot change it, so the connection ends ("key_limit") instead of going on under one AES-GCM key. Tests lower it.
+   */
+  static KEY_VOLUME = 16 * 1024 ** 3;
   /** 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
   get isBlocked() { return this.blocked; }
   drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
@@ -199,7 +204,10 @@ export class Conn {
   private seal(pt: Uint8Array) { this.sealParts([pt]); }
   /** The plaintext as parts (a small head and a large body): with aead2 each is encrypted and written as it is. */
   private sealParts(parts: Uint8Array[]) {
-    for (const p of parts) this.sentUnderKey += p.length;
+    if (this.ended) return;
+    let n = 0; for (const p of parts) n += p.length;
+    if (this.sentUnderKey + n > Conn.KEY_VOLUME && !this.proto.includes("rk1")) return this.end("key_limit");
+    this.sentUnderKey += n;
     if (!this.native) return this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(parts.length === 1 ? parts[0]! : concat(...parts)));
     const c = createCipheriv("aes-256-gcm", this.sendKey!, nonce12(this.sendN++), { authTagLength: 16 });
     const out = parts.map((p) => c.update(p)); c.final(); // GCM's final gives no bytes
@@ -232,7 +240,7 @@ export class Conn {
   private rekeyIfDue() {
     if (!this.ready || !this.proto.includes("rk1")) return;
     // 3.8: also after 16 GiB under one key (AES-GCM's safe volume is far above it; at 500 MB/s five minutes is 150 GB)
-    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < 16 * 1024 ** 3) return;
+    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < Conn.KEY_VOLUME - 1024 * 1024) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
     this.stat.rekeys++;
     const old = this.sendKey!;
@@ -297,8 +305,8 @@ export class Conn {
     try { pt = this.unseal(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
     // 3.6: a flood of messages from a proved peer ends its connection
-    const now = this.lastRx;
-    this.tokens = Math.min(this.burst, this.tokens + ((now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
+    const now = performance.now();
+    this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
     if (--this.tokens < 0) return this.end("rate");
     if (pt[0] === 0x01) {
       // binary frames only once the connection is open; a type this version does not know is a newer peer's: ignored

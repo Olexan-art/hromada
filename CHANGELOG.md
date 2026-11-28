@@ -15,6 +15,22 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 - `callAny({ retryOnTimeout: false })`: no second member after a timeout. A call that timed out may still have run, so
   the default (true, as before) is at least once, not exactly once - pass false for a call that must not run twice.
 - README: the first example runs as it is (a real handler, and both nodes stopped); a test runs it from the README.
+- **drop**: chunks checked but not yet on disk are bounded (16 MB a stream; past that the stream is closed and the
+  transfer ends as `cut` - a sender faster than the disk, or a hostile one, grew the queue without a limit); one
+  `pvm-drop-done` per transfer (a second call with the same id while the first runs is `busy`); the file is not renamed
+  over a symbolic link put at it, or at its part, while the transfer ran (`bad_path`).
+- The message rate limit refills on a monotonic clock (a wall clock set back by NTP stopped it, and the connection
+  ended as `rate`).
+- One send key never seals more than 16 GiB: with `rk1` the key changes before that (as since 3.8); with a peer
+  without `rk1` the connection now ends (`key_limit`) instead of going on under the same AES-GCM key.
+- **Relays with a token**: `startRelay({ token })`, `hromada relay --token T`; members pass `relay: { host, port, token }`,
+  `--relay-token T` or `HROMADA_RELAY_TOKEN`. A client proves the token with HMAC-SHA256(token, room); the token never
+  travels to the relay. Invites carry it (`host:port#token`; hromada before 5.3.3 cannot read such an invite). A relay
+  without a token takes both lines, so nothing changes for existing relays and clients.
+- The command line is read once (`--flag value` or `--flag=value`): a flag that needs a value and has none is an error
+  (`--relay --dht` took "--dht" as the relay), `host:port` and ports are checked, an unknown flag is reported.
+- Docs: `--tools` limits `tools/list` and `tools/call` only; `resources/read`, `prompts/get` and the other MCP methods
+  pass (limits for them are planned for 5.4).
 
 ## 5.3.2 - 2026-11-28
 

@@ -24,7 +24,7 @@ import { isObj } from "./checks.js";
 import { devOf } from "./cred.js";
 import { PeerNode } from "./node.js";
 import { HromadaError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
-import { relayDial, relayRoom } from "./relay.js";
+import { relayDial, relayRoom, RELAY_TOKEN } from "./relay.js";
 import type { SwarmOptions } from "./swarm.js";
 import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
 
@@ -51,7 +51,7 @@ export interface MeshOptions {
   /** LAN discovery's UDP port; 0 turns it off. */
   discoveryPort?: number;
   /** A hromada relay both sides can reach (see hromada/relay): members that cannot reach each other meet there. */
-  relay?: { host: string; port: number };
+  relay?: { host: string; port: number; /** 5.3.3: the relay's token (see hromada/relay); it goes into invites too */ token?: string };
   /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
   dht?: boolean | SwarmOptions;
   /** How long a credential issued to a member lasts (365 days). */
@@ -142,7 +142,7 @@ export function parseTtl(t: string | number | undefined, fallback = 10 * 60_000)
 
 // ---------- the invite: version, issuer, founder, guest seed, guest signature, expiry, addresses, relay ----------
 
-interface Invite { issuer: Uint8Array; founder: Uint8Array; seed: Uint8Array; csig: Uint8Array; exp: number; addrs: string[]; relay?: { host: string; port: number } }
+interface Invite { issuer: Uint8Array; founder: Uint8Array; seed: Uint8Array; csig: Uint8Array; exp: number; addrs: string[]; relay?: { host: string; port: number; token?: string } }
 
 function guestCred(seed: Uint8Array, exp: number) {
   const dev = b64url(ed25519.getPublicKey(seed));
@@ -151,7 +151,9 @@ function guestCred(seed: Uint8Array, exp: number) {
 
 function encodeInvite(x: Invite): string {
   const ip4 = x.addrs.map((a) => { const [h, p] = a.split(":"); return [...h!.split(".").map(Number), Number(p) >> 8, Number(p) & 255]; }).slice(0, 8);
-  const relay = x.relay ? utf8(`${x.relay.host}:${x.relay.port}`) : new Uint8Array(0);
+  // 5.3.3: host:port#token for a relay with a token (an older hromada cannot read such an invite)
+  const relay = x.relay ? utf8(`${x.relay.host}:${x.relay.port}${x.relay.token ? "#" + x.relay.token : ""}`) : new Uint8Array(0);
+  if (relay.length > 255) throw new RangeError("the relay's address and token are too long for an invite");
   const out = new Uint8Array(1 + 32 + 32 + 32 + 64 + 4 + 1 + ip4.length * 6 + 1 + relay.length);
   let o = 0;
   out[o++] = 1;
@@ -179,7 +181,11 @@ export function decodeInvite(s: string): Invite {
   for (let i = 0; i < n; i++) { const a = take(6); addrs.push(`${a[0]}.${a[1]}.${a[2]}.${a[3]}:${(a[4]! << 8) | a[5]!}`); }
   const rl = b[o++]!; if (o + rl !== b.length) throw bad();
   let relay: Invite["relay"];
-  if (rl) { const r = new TextDecoder().decode(take(rl)), i = r.lastIndexOf(":"); relay = { host: r.slice(0, i), port: Number(r.slice(i + 1)) }; if (!relay.host || !(relay.port > 0 && relay.port < 65536)) throw bad(); }
+  if (rl) {
+    const all = new TextDecoder().decode(take(rl)), h = all.indexOf("#"), r = h < 0 ? all : all.slice(0, h), token = h < 0 ? undefined : all.slice(h + 1), i = r.lastIndexOf(":");
+    relay = { host: r.slice(0, i), port: Number(r.slice(i + 1)), ...(token !== undefined ? { token } : {}) };
+    if (!relay.host || !(relay.port > 0 && relay.port < 65536) || (token !== undefined && !RELAY_TOKEN.test(token))) throw bad();
+  }
   return { issuer, founder, seed, csig, exp, addrs, ...(relay ? { relay } : {}) };
 }
 
@@ -248,7 +254,7 @@ const mergeSpent = (a: MeshState["spent"] = [], b: MeshState["spent"] = []) => {
 };
 
 /** Adds an invite to a founder's state and returns it (the state is saved by the caller). */
-function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): { invite: string; dev: string } {
+function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string } }): { invite: string; dev: string } {
   if (!st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can invite");
   const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
   const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
@@ -266,7 +272,7 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
  * An invite made without opening the mesh - for a CLI, while another process (the one that serves) holds it open: that
  * process picks the invite up from the folder. The mesh must have been opened once (its port is known).
  */
-export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): string {
+export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string } }): string {
   if (!load(o.dir)) throw new HromadaError("no_mesh", `no mesh in ${o.dir}`);
   // 5.0: read, add and write under the state lock, so a serving process's save in between is not undone
   return withStateLock(o.dir, () => {
@@ -673,7 +679,7 @@ export class Mesh {
       try {
         while (this.alive && !this.node.peers().some((p) => p.dev === dev) && (secret ? this.st.known[dev] !== undefined : !!this.pendingInvite(dev))) {
           const t0 = Date.now();
-          const got = await relayDial(this.node, r.host, r.port, relayRoom(this.dev, dev, secret), 65_000, { signal: this.quit.signal });
+          const got = await relayDial(this.node, r.host, r.port, relayRoom(this.dev, dev, secret), 65_000, { signal: this.quit.signal, ...(r.token ? { token: r.token } : {}) });
           if (got) break;
           // the room timed out (a minute's wait): try again at once; an error: wait longer each time, up to 30 s
           wait = Date.now() - t0 > 50_000 ? 1000 : Math.min(30_000, wait * 2);
@@ -774,7 +780,7 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     const reach = async (ms: number) => {
       const until = Date.now() + ms;
       for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
-      if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()));
+      if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()), x.relay.token ? { token: x.relay.token } : {});
       while (!here() && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
     };
     await reach(deadline - Date.now());

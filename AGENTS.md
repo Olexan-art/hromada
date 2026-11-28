@@ -51,7 +51,8 @@ or a stream: `const s = mesh.node.openStream(dev, "backup"); s.write(chunk)` (re
 sender: `await dropSend(mesh, "nas", "./big.bin")` -> `{ reused, sentBytes }`. CLI: `hromada drop receive` / `drop send <file> --to <member>`.
 
 **Expose only some tools, log calls:** `exposeMcp(mesh, { as, cmd, tools: ["read_file"], onCall: (e) => log(e) })`; CLI
-`--tools read_file --audit calls.jsonl`. The bridge pins the server's tools; after a legitimate change: `--accept-tools`.
+`--tools read_file --audit calls.jsonl`. `--tools` limits `tools/list` and `tools/call` only: `resources/read`, `prompts/get` and
+other methods pass (planned for 5.4). The bridge pins the server's tools; after a legitimate change: `--accept-tools`.
 
 **Hide who is in the mesh:** `createMesh({ dir, hideIdentity: true })` on the founder (every member must run 5.1+).
 
