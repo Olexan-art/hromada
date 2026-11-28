@@ -1,4 +1,4 @@
-// pvlink 3.1: files of any kind (audio, video, documents) between two computers: offered, decided by the receiver,
+// 3.1: files of any kind (audio, video, documents) between two computers: offered, decided by the receiver,
 // sent in chunks with a window, resumed, checked whole.
 import { test } from "node:test";
 import assert from "node:assert/strict";

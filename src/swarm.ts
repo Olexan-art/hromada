@@ -1,4 +1,4 @@
-// Stage 2 of docs/PLAN-P2P.md (owner, 2026-11-27: "the global web matters most, ideally with no server at all"):
+// hromada/hyperswarm: the internet without a server of ours.
 // computers anywhere find each other on the public Hyperswarm DHT and connect through their home routers (UDP hole
 // punching). There is no server of ours on the way. Each connection is handed to the same node as a local one, so
 // the credential check, the encryption and the work over it are the same.
@@ -49,7 +49,7 @@ export class SwarmLink {
       // a reset or a closed peer must never become an uncaught error (it did in the first test: a dialog in the app)
       conn.on("error", () => {});
       this.met++;
-      this.node.adopt(conn);
+      this.node.adopt(conn, false, "", "dht");
     });
     const d = this.swarm!.join(Buffer.from(this.topic()), { server: true, client: true });
     await d.flushed();

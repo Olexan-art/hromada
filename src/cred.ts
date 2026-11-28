@@ -23,5 +23,5 @@ export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[],
   if (exp <= now) return { code: "expired" };
   return { peer: { dev: b64url(devPub), owner: c.owner, name: typeof c.name === "string" ? c.name.slice(0, 80) : "", ...(c.anon === true ? { anon: true } : {}) }, devPub, exp };
 }
-export const devOf = (s: LanSelf): string => { try { const c: unknown = JSON.parse(fromUtf8(fromB64url(s.cred))); return isObj(c) && typeof c.dev === "string" ? c.dev : ""; } catch { return ""; } };
+export const devOf = (s: Pick<LanSelf, "cred">): string => { try { const c: unknown = JSON.parse(fromUtf8(fromB64url(s.cred))); return isObj(c) && typeof c.dev === "string" ? c.dev : ""; } catch { return ""; } };
 

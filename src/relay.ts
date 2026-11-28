@@ -95,7 +95,7 @@ export function relayDial(node: PeerNode, host: string, port: number, room: stri
       s.on("data", onOk);
     });
     const start = () => {
-      const c = node.adopt(s, false);
+      const c = node.adopt(s, false, "", "relay");
       s.resume(); // paused to put back what came after OK; adopting does not resume an explicitly paused socket
       if (!c) { clearTimeout(t); return resolve(null); }
       const ready = c.onReady; c.onReady = (x) => { ready(x); clearTimeout(t); resolve(x.peer); };

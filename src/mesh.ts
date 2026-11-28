@@ -16,7 +16,7 @@
 // Members are addressed by name and by what they can do: `advertise({ caps: ["gpu"] })`, then `callAny({ cap: "gpu" },
 // "infer", body)` - the least busy member with that cap is called, and the next one if it goes or times out.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -90,11 +90,18 @@ interface MeshState {
   revoked: string[];
   /** the identities after the main one (MESH_SLOTS - 1) */
   slots?: Array<{ devSeed: string; cred: string; csig: string }>;
+  /** 5.0, founder: a member's main identity -> the other identities enrolled with it (revoked together) */
+  groups?: Record<string, string[]>;
+  /** 5.0, founder: invites used, until they would have expired (another process that saved a stale copy cannot bring one back) */
+  spent?: Array<{ dev: string; exp: number }>;
 }
 
 const ownerOfMesh = (mesh: string) => createHash("sha256").update("pvm:" + mesh).digest("hex").slice(0, 32);
 const guestOwner = (dev: string) => createHash("sha256").update("pvm-invite:" + dev).digest("hex").slice(0, 32);
 const cleanName = (s: unknown, fallback: string) => (typeof s === "string" ? [...s].filter((ch) => ch.charCodeAt(0) > 31 && ch.charCodeAt(0) !== 127).join("").trim().slice(0, 64) : "") || fallback;
+/** 5.0: a member's name never starts with "~" (the guest identity's "~invite" is reserved). */
+const memberName = (s: unknown, fallback: string) => cleanName(s, fallback).replace(/^~+/, "").trim() || fallback;
+const isKey = (d: unknown): d is string => { if (typeof d !== "string" || d.length > 64) return false; try { return fromB64url(d).length === 32; } catch { return false; } };
 const cleanCaps = (a: unknown): string[] => (Array.isArray(a) ? [...new Set(a.filter((x): x is string => typeof x === "string" && /^[a-z0-9][a-z0-9._:-]{0,39}$/i.test(x)))].slice(0, 32) : []);
 
 function signCred(seed: Uint8Array, body: Record<string, unknown>) {
@@ -171,11 +178,38 @@ function load(dir: string): MeshState | null {
   return s as unknown as MeshState;
 }
 function save(dir: string, s: MeshState) {
-  mkdirSync(dir, { recursive: true });
+  // 5.0: the folder is this user's only (0700) and the file 0600 every time - a leftover .tmp kept the mode it had
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const f = join(dir, "mesh.json"), tmp = f + ".tmp";
+  try { unlinkSync(tmp); } catch { /* none */ }
   writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 });
   renameSync(tmp, f);
+  if (process.platform !== "win32") try { chmodSync(f, 0o600); } catch { /* best effort */ }
 }
+
+/**
+ * 5.0: one writer of mesh.json at a time across processes (the serving process and a CLI making an invite): a lock file
+ * made exclusively, waited for up to 3 s; one older than 10 s is a crashed writer's and is taken over.
+ */
+function withStateLock<T>(dir: string, f: () => T): T {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const p = join(dir, "mesh.json.lock"), t0 = Date.now();
+  for (;;) {
+    try { closeSync(openSync(p, "wx", 0o600)); break; } catch (e) {
+      if ((e as { code?: string }).code !== "EEXIST") throw e;
+      try { if (Date.now() - statSync(p).mtimeMs > 10_000) { unlinkSync(p); continue; } } catch { continue; }
+      if (Date.now() - t0 > 3000) throw new HromadaError("busy", `${p}: another process is writing the mesh state`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try { return f(); } finally { try { unlinkSync(p); } catch { /* gone */ } }
+}
+/** 5.0: the used invites of two copies of the state, without the ones past their expiry. */
+const mergeSpent = (a: MeshState["spent"] = [], b: MeshState["spent"] = []) => {
+  const now = Date.now(), m = new Map<string, number>();
+  for (const x of [...a, ...b]) if (x && typeof x.dev === "string" && typeof x.exp === "number" && x.exp > now) m.set(x.dev, x.exp);
+  return [...m].map(([dev, exp]) => ({ dev, exp }));
+};
 
 /** Adds an invite to a founder's state and returns it (the state is saved by the caller). */
 function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): { invite: string; dev: string } {
@@ -193,12 +227,15 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
  * process picks the invite up from the folder. The mesh must have been opened once (its port is known).
  */
 export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): string {
-  const st = load(o.dir);
-  if (!st) throw new HromadaError("no_mesh", `no mesh in ${o.dir}`);
-  if (!st.port) throw new HromadaError("no_port", "open the mesh once first (its port goes into the invite)");
-  const r = makeInvite(st, st.port, o);
-  save(o.dir, st);
-  return r.invite;
+  if (!load(o.dir)) throw new HromadaError("no_mesh", `no mesh in ${o.dir}`);
+  // 5.0: read, add and write under the state lock, so a serving process's save in between is not undone
+  return withStateLock(o.dir, () => {
+    const st = load(o.dir)!;
+    if (!st.port) throw new HromadaError("no_port", "open the mesh once first (its port goes into the invite)");
+    const r = makeInvite(st, st.port, o);
+    save(o.dir, st);
+    return r.invite;
+  });
 }
 
 /** Takes identity `n`'s lock in `dir` (a file holding this process id); a lock whose process has gone is taken over. */
@@ -207,7 +244,10 @@ function lockSlot(dir: string, n: number): string | null {
   for (let k = 0; k < 2; k++) {
     try { const fd = openSync(p, "wx", 0o600); writeFileSync(fd, String(process.pid)); closeSync(fd); return p; } catch (e) {
       if ((e as { code?: string }).code !== "EEXIST") return null;
-      const pid = Number(readFileSync(p, "utf8"));
+      let pid = 0; try { pid = Number(readFileSync(p, "utf8")); } catch { return null; }
+      // 5.0: an empty lock is one another process has just made and not yet written its id to: it is held, not stale
+      // (taken as stale before, two processes could both hold one identity); only an old empty one is a crash's
+      if (!(pid > 0)) { let old = false; try { old = Date.now() - statSync(p).mtimeMs > 10_000; } catch { /* gone */ } if (!old) return null; }
       let alive = pid > 0 && pid !== process.pid;
       if (alive) { try { process.kill(pid, 0); } catch (x) { alive = (x as { code?: string }).code === "EPERM"; } }
       if (alive || pid === process.pid) return null;
@@ -241,21 +281,34 @@ export class Mesh {
       ...o.node,
       self: () => this.self,
       issuers: st.issuers.map(fromB64url),
+      // 5.0: the beacon keyed by the mesh's secret, not by the issuer's public key every invite carries
+      beaconKey: o.node?.beaconKey ?? Buffer.from(st.secret, "hex"),
+      // 5.0: an invite's guest identity may ask for its credential and nothing else (no streams, files or other methods)
+      restrict: (p) => (p.name === INVITE_NAME ? ["pvm-enroll"] : o.node?.restrict?.(p) ?? null),
       ...(o.discoveryPort !== undefined ? { discoveryPort: o.discoveryPort } : {}),
       listenPort: slot === 0 ? o.port ?? st.port ?? 0 : 0,
       isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev)) || !!o.node?.isRevoked?.(p),
       onPeers: (ps) => { this.peersChanged(ps); o.node?.onPeers?.(ps); },
     });
     this.node.handle("pvm-ad", (m) => typeof m.n === "string" && Array.isArray(m.c) && Array.isArray(m.k) && (m.rv === undefined || Array.isArray(m.rv)), (p, m) => this.heardAd(p, m));
-    this.node.serve("pvm-enroll", (b) => isObj(b) && typeof b.dev === "string" && b.dev.length < 64, (p, b) => this.enroll(p, b as { dev: string; name?: string }));
+    this.node.serve("pvm-enroll", (b) => isObj(b) && isKey(b.dev), (p, b) => this.enroll(p, b as { dev: string; name?: string }));
+    // 5.0: a round trip, for a panel (a member before 5.0 answers no_method, which times the trip as well)
+    this.node.serve("pvm-rtt", () => true, () => null);
+    // 5.0: a revocation made in another process of the founder's computer (hromada top beside hromada mcp expose)
+    this.node.serve("pvm-revoke", (b) => isObj(b) && typeof b.dev === "string", (p, b) => {
+      if (this.slot !== 0 || !this.ownDevs().includes(p.dev)) throw new HromadaError("refused");
+      return this.revoke((b as { dev: string }).dev);
+    });
   }
+  /** This device's identities (the main one and the slots). */
+  private ownDevs(): string[] { return [devOf(this.st), ...(this.st.slots ?? []).map((s) => devOf(s))]; }
 
   /** Opens the mesh kept in `dir`, or founds a new one there. */
   static async open(o: MeshOptions): Promise<Mesh> {
     let st = load(o.dir);
     if (!st) {
       const issuerSeed = ed25519.utils.randomSecretKey(), devSeed = ed25519.utils.randomSecretKey(), mesh = randomBytes(8).toString("hex");
-      const dev = b64url(ed25519.getPublicKey(devSeed)), name = cleanName(o.name, os.hostname());
+      const dev = b64url(ed25519.getPublicKey(devSeed)), name = memberName(o.name, os.hostname());
       st = {
         v: 1, mesh, secret: randomBytes(32).toString("hex"), issuers: [b64url(ed25519.getPublicKey(issuerSeed))], issuerSeed: b64url(issuerSeed),
         founder: dev, devSeed: b64url(devSeed), ...signCred(issuerSeed, { v: 2, owner: ownerOfMesh(mesh), dev, kem: ZERO_KEM, name, exp: Date.now() + 100 * 365 * 86_400_000 }),
@@ -328,16 +381,25 @@ export class Mesh {
   /** Invites another process wrote to the folder (createInviteOffline) join this one's; used and expired ones leave. */
   private syncInvites() {
     const now = Date.now(), seen = new Set(this.st.invites.map((i) => i.dev));
-    let disk: MeshState["invites"] = [];
-    try { disk = load(this.o.dir)?.invites ?? []; } catch { /* a half-written file: next time */ }
-    for (const i of disk) if (!seen.has(i.dev) && !this.used.has(i.dev)) { this.st.invites.push(i); if (i.exp > now) this.lobby(i.dev, ""); }
+    let disk: MeshState | null = null;
+    try { disk = load(this.o.dir); } catch { /* a half-written file: next time */ }
+    // 5.0: used invites are kept in the state until they would have expired, so a stale copy another process wrote back
+    // cannot make one usable again (they were kept in memory only, and lost with a restart)
+    this.st.spent = mergeSpent(this.st.spent, disk?.spent);
+    for (const s of this.st.spent) this.used.add(s.dev);
+    for (const i of disk?.invites ?? []) if (!seen.has(i.dev) && !this.used.has(i.dev)) { this.st.invites.push(i); if (i.exp > now) this.lobby(i.dev, ""); }
     this.st.invites = this.st.invites.filter((i) => i.exp > now && !this.used.has(i.dev));
   }
-  /** Saves the state, keeping invites another process added meanwhile. */
-  private persist() { if (this.slot !== 0) return; if (this.st.issuerSeed) this.syncInvites(); save(this.o.dir, this.st); }
+  /** Saves the state, keeping invites another process added meanwhile (under the state lock: 5.0). */
+  private persist() {
+    if (this.slot !== 0) return;
+    try { withStateLock(this.o.dir, () => { if (this.st.issuerSeed) this.syncInvites(); save(this.o.dir, this.st); }); }
+    catch { /* another writer held it past 3 s: the next change saves this one too */ }
+  }
 
   private pendingInvite(dev: string) {
     const now = Date.now();
+    if (this.used.has(dev) || this.st.spent?.some((s) => s.dev === dev)) return undefined; // 5.0: used is used, in any process
     this.st.invites = this.st.invites.filter((i) => i.exp > now);
     let inv = this.st.invites.find((i) => i.dev === dev);
     if (!inv && this.slot === 0 && this.st.issuerSeed && !this.used.has(dev)) { this.syncInvites(); inv = this.st.invites.find((i) => i.dev === dev); }
@@ -359,35 +421,58 @@ export class Mesh {
   private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
     const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
     if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
-    const more = Array.isArray(b.more) ? b.more.slice(0, MESH_SLOTS - 1).filter((d): d is string => typeof d === "string" && d.length < 64) : [];
-    let pub: Uint8Array; try { pub = fromB64url(b.dev); } catch { throw new HromadaError("refused"); }
-    if (pub.length !== 32) throw new HromadaError("refused");
+    if (!isKey(b.dev) || this.st.revoked.includes(b.dev)) throw new HromadaError("refused");
+    // 5.0: the other identities must be keys, not already known, and not the main one
+    const more = Array.isArray(b.more) ? [...new Set(b.more.filter(isKey))].filter((d) => d !== b.dev && this.st.known[d] === undefined && !this.st.revoked.includes(d)).slice(0, MESH_SLOTS - 1) : [];
     this.used.add(inv.dev); // used: the guest identity is refused from now on
+    this.st.spent = mergeSpent(this.st.spent, [{ dev: inv.dev, exp: inv.exp }]);
     this.st.invites = this.st.invites.filter((i) => i !== inv);
-    const name = cleanName(b.name, "device");
+    // 5.0: names are unique in the mesh as the founder knows it (a second "laptop" is "laptop-2"): `allow` lists may name members
+    const taken = new Set(Object.entries(this.st.known).filter(([d]) => d !== b.dev).map(([, n]) => n).concat(this.st.name));
+    const base = memberName(b.name, "device");
+    let name = base; for (let k = 2; taken.has(name); k++) name = `${base.slice(0, 60)}-${k}`;
     this.st.known[b.dev] = name;
+    this.st.groups = { ...this.st.groups, [b.dev]: more };
     this.persist();
     setImmediate(() => this.broadcastAd()); // the others learn of the new member (by device id: a relay room for it)
     const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed);
     const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
-    return { ...c, more: extra, mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
+    return { ...c, more: extra, name, mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
   }
 
-  /** Founder only: a member that may not come back (told to every member it meets). */
-  revoke(dev: string) {
+  /**
+   * Founder only: a member that may not come back (told to every member it meets). `target` is a device id or a member's
+   * name. 5.0: every identity the member was enrolled with goes too (before, its seven other identities stayed valid);
+   * from another process of the founder's computer the main process is asked to do it.
+   */
+  async revoke(target: string): Promise<void> {
     if (!this.st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can revoke");
-    if (!this.st.revoked.includes(dev)) this.st.revoked.push(dev);
-    delete this.st.known[dev];
+    const dev = this.st.known[target] !== undefined || this.st.groups?.[target] ? target
+      : this.members().find((m) => m.name === target)?.dev ?? Object.entries(this.st.known).find(([, n]) => n === target)?.[0] ?? target;
+    if (this.ownDevs().includes(dev)) throw new HromadaError("refused", "the founder cannot revoke its own identities");
+    if (this.slot !== 0) { await this.node.call(devOf(this.st), "pvm-revoke", { dev }, { timeoutMs: 10_000 }); return; }
+    const main = this.st.groups?.[dev] ? dev : Object.entries(this.st.groups ?? {}).find(([, l]) => l.includes(dev))?.[0];
+    const all = [...new Set([dev, ...(main ? [main, ...(this.st.groups?.[main] ?? [])] : [])])];
+    for (const d of all) { if (!this.st.revoked.includes(d)) this.st.revoked.push(d); delete this.st.known[d]; }
     this.persist();
     this.broadcastAd();
+  }
+
+  /** 5.0: the round trip to a connected member in milliseconds, or null when it does not answer within 3 s. */
+  async rtt(dev: string): Promise<number | null> {
+    const t0 = performance.now();
+    try { await this.node.call(dev, "pvm-rtt", null, { timeoutMs: 3000 }); } catch (e) {
+      if ((e as { code?: string }).code !== "no_method") return null;
+    }
+    return performance.now() - t0;
   }
 
   // ---------- members, names and caps ----------
 
   /** Says this device's name and caps to every member (and keeps them). */
   advertise(a: { name?: string; caps?: string[] }) {
-    if (a.name !== undefined) this.st.name = cleanName(a.name, this.st.name);
+    if (a.name !== undefined) this.st.name = memberName(a.name, this.st.name);
     if (a.caps !== undefined) this.st.caps = cleanCaps(a.caps);
     this.persist();
     this.broadcastAd();
@@ -528,10 +613,13 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, deadline - Date.now()));
     while (!here() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100)); // LAN discovery
     if (!here()) throw new HromadaError("gone", "the founder could not be reached");
-    const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed)), name = cleanName(o.name, os.hostname());
+    const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed));
     const extraSeeds = Array.from({ length: MESH_SLOTS - 1 }, () => ed25519.utils.randomSecretKey());
-    const r = (await n.call(founder, "pvm-enroll", { dev, name, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 })) as Record<string, unknown>;
+    const asked = memberName(o.name, os.hostname());
+    const r = (await n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 })) as Record<string, unknown>;
     if (!isObj(r) || typeof r.cred !== "string" || typeof r.csig !== "string" || typeof r.mesh !== "string" || typeof r.secret !== "string") throw new HromadaError("refused", "the founder's answer is not a credential");
+    // 5.0: the name the founder gave (it differs when another member had the one asked for); the credential holds it
+    const name = typeof r.name === "string" && r.name ? memberName(r.name, asked) : asked;
     const st: MeshState = {
       v: 1, mesh: r.mesh, secret: r.secret, issuers: [b64url(x.issuer)], founder, devSeed: b64url(devSeed), cred: r.cred, csig: r.csig, name,
       ...(typeof r.role === "string" && r.role ? { role: r.role } : {}),

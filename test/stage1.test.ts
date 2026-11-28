@@ -1,4 +1,4 @@
-// 3.2: timings per node, statistics without addresses, the in-memory wire pair of pvlink/testing.
+// 3.2: timings per node, statistics without addresses, the in-memory wire pair of hromada/testing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TestNode as LanNode } from "./pages.js";

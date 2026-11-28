@@ -32,7 +32,13 @@ export function rekeyTimings(t: { frames?: number; ms?: number }) { if (t.frames
  */
 /** 3.7.1: aead2 is said only where AES-256-GCM really works here (it does in Node and in Electron's BoringSSL). */
 export const AEAD2 = (() => { try { const k = Buffer.alloc(32), n = Buffer.alloc(12), c = createCipheriv("aes-256-gcm", k, n); c.update(Buffer.from([1])); c.final(); c.getAuthTag(); return true; } catch { return false; } })();
-export const PROTO_CAPS: readonly string[] = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "rpc1", "mf1", "st1", ...(AEAD2 ? ["aead2"] : [])];
+export const PROTO_CAPS: readonly string[] = ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "rpc1", "mf1", "st1", ...(AEAD2 ? ["aead2"] : []), "lk1"];
+/**
+ * 5.0: how a connection reached the peer. Both ends of one connection see the same kind, so with `lk1` (both said it) two
+ * connections to one peer are ranked the same way on both sides: direct before DHT before anything else before relay.
+ */
+export type LinkType = "direct" | "dht" | "relay" | "other";
+export const LINK_RANK: Record<LinkType, number> = { direct: 3, dht: 2, other: 1, relay: 0 };
 /** 3.1: a file offered to this computer: what the sender says it is. The name is the sender's word, never a path. */
 export interface FileMeta { id: number; name: string; mime: string; size: number; sha256: string; chunk: number }
 /** What a file transfer came to. */
@@ -131,6 +137,16 @@ export interface LanOptions {
   reconnect?: boolean | { maxDelayMs?: number };
   /** 4.1: LAN announcements carry a token that changes every minute instead of the device id. */
   privateBeacon?: boolean;
+  /**
+   * 5.0: the key of the private beacon's token (default: the issuers' public keys, which anyone who saw an invite holds).
+   * Give a secret every member shares (hromada/mesh uses the mesh's secret), so only members can link a token to a device.
+   */
+  beaconKey?: Uint8Array;
+  /**
+   * 5.0: a peer for which this returns a list may only call those rpc methods: its streams, shared-file requests, file
+   * offers and application messages are refused or ignored. hromada/mesh uses it for an invite's guest identity.
+   */
+  restrict?: (peer: PeerInfo) => readonly string[] | null;
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }
@@ -146,7 +162,47 @@ export type FileCode = "gone" | "unsupported" | "io" | "timeout" | "refused" | "
 /** What hromada throws (rarely: most outcomes are codes in results); `code` is stable, the message is not. */
 export class HromadaError extends Error {
   constructor(readonly code: string, message?: string) { super(message ?? code); this.name = "HromadaError"; }
+  /** 5.0: what to do about it, in one sentence (undefined for a code without advice). */
+  get hint(): string | undefined { return ERROR_HINTS[this.code]; }
 }
+/**
+ * 5.0: every code hromada throws or ends a connection with, and what to do about it. The codes are stable; the advice may
+ * get better. Shown by the `hromada` command after the message.
+ */
+export const ERROR_HINTS: Readonly<Record<string, string>> = {
+  gone: "The peer is not connected (or went mid-call). Check that it runs, then retry; callAny moves on by itself.",
+  timeout: "No answer in time. The peer may be busy or asleep: retry, or pass a larger timeoutMs.",
+  aborted: "Your AbortSignal fired. Nothing to fix.",
+  unsupported: "The peer runs a version without this feature. Update hromada on that computer.",
+  no_method: "The peer serves no such method. Check the name, and that serve() ran before the call.",
+  bad_request: "The peer's check() refused the body. Send what its check expects.",
+  failed: "The peer's handler threw. Look at the peer's own logs.",
+  refused: "The other side said no (a used, expired or unknown invite; not the founder; not on the allow list).",
+  no_peer: "No connected member has that cap or name. Check `hromada members` and the cap you advertise.",
+  busy: "Every identity in this folder is held by a running process. Pass slot: \"auto\", or stop the other process.",
+  bad_invite: "That is not a whole hromada:// invite. Copy the full line again.",
+  expired: "The invite (or credential) has expired. Ask the founder for a new one: `hromada invite`.",
+  other_mesh: "This folder already holds another mesh. Use another --dir to join a second mesh.",
+  not_founder: "Only the computer that founded the mesh can invite or revoke. Run the command there.",
+  not_main: "Invites come from the main process. Use createInviteOffline (the `hromada invite` command) instead.",
+  no_mesh: "No mesh in that folder yet. Run `hromada init` first (or pass the right --dir).",
+  no_port: "Open the mesh once first (`hromada init`), so its port is known for the invite.",
+  no_slot: "This device has no identity with that number. Use 0, or slot: \"auto\".",
+  bad_ttl: "A ttl is a number with ms, s, m, h or d, for example \"10m\".",
+  bad_name: "Names are letters, digits, dot, dash and underscore (40 at most).",
+  bad_type: "Message types, methods and stream kinds are lower case letters, digits and dashes (2-41).",
+  taken: "That name is already in use here. Pick another.",
+  ended: "The stream has ended. Open a new one.",
+  bad_state: "mesh.json is damaged. Restore it from a backup, or remove the folder and join again.",
+  no_topic: "SwarmLink needs a 32-byte topic: swarmTopic(name) or privateTopic(name, secret).",
+  bad_cred: "The peer's credential is malformed. It must be issued by your issuer (createMesh/joinMesh do it for you).",
+  bad_csig: "The peer's credential was signed by an issuer you do not trust: it belongs to another mesh.",
+  bad_proof: "The handshake failed: the peer does not hold the key its credential names, or a man in the middle.",
+  old_peer: "The peer lacks a protocol addition you require (requireProto / privateHello). Update it.",
+  revoked: "The founder revoked this device. It needs a new invite to come back.",
+  too_many: "Too many unproved connections at once. Raise limits.maxPending if this is legitimate.",
+  rate: "The peer sent more messages a second than allowed (limits.msgsPerSec).",
+};
 /** @deprecated the name before 5.0: HromadaError */
 export const PvlinkError = HromadaError;
 export type PvlinkError = HromadaError;

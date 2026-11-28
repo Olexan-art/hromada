@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// hromada: the command. A mesh of one's own computers, and (5.0) a local MCP server used from another one. See hromada/mesh, hromada/mcp.
+// hromada: the command. A mesh of one's own computers, and a local MCP server used from another one. See hromada/mesh, hromada/mcp.
 //
 //   on the computer with the server (once):   hromada init --name gpu-box
 //                                             hromada mcp expose --as files --cmd "python my_mcp_server.py"
@@ -7,11 +7,13 @@
 //   on the laptop (once):                     hromada join hromada://...  --name laptop
 //   in the AI client's MCP config:            command "npx", args ["hromada", "mcp", "bridge", "--server", "files"]
 //
-// stdout belongs to MCP in `bridge`: everything this tool says goes to stderr.
+// stdout belongs to MCP in `bridge`: everything this tool says goes to stderr (`invite` prints the invite on stdout).
 import os from "node:os";
 import { join } from "node:path";
 import { bridgeMcp, exposeMcp } from "./mcp.js";
 import { createInviteOffline, createMesh, joinMesh, type MeshOptions } from "./mesh.js";
+import { ERROR_HINTS } from "./proto.js";
+import { runTop } from "./top.js";
 
 const say = (s: string) => process.stderr.write(s + "\n");
 // "hromada mcp expose" and "hromada mcp bridge": the word mcp is dropped ("expose" and "bridge" alone work too)
@@ -28,6 +30,8 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
   mcp expose --as NAME --cmd "COMMAND" [--allow a,b]   serve a stdio MCP server to the mesh (keeps running)
   mcp bridge --server NAME [--peer P]      run in the AI client's MCP config instead of the server
   members                                  who is connected now
+  top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
+  revoke  <name|device>                    founder: a member that may not come back (all its identities)
 
   every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P`;
 
@@ -35,6 +39,8 @@ async function main() {
   const dir = flag("dir") ?? join(os.homedir(), ".hromada");
   const relay = hostPort(flag("relay"));
   const base: MeshOptions = { dir, ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };
+  // 5.0: the commands that look or bridge take any free identity, so they run beside `expose` (which holds the main one)
+  const side: MeshOptions = { ...base, slot: "auto" };
   switch (cmd) {
     case "init": {
       const m = await createMesh(base);
@@ -61,16 +67,17 @@ async function main() {
       if (!as || !command) throw new Error('expose --as NAME --cmd "COMMAND"');
       const m = await createMesh(base);
       const allow = flag("allow")?.split(",").map((s) => s.trim()).filter(Boolean);
-      exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
-      say(`exposing "${as}" to mesh ${m.id} as "${m.name}" (port ${m.port}); Ctrl+C stops`);
-      const stop = async () => { await m.stop(); process.exit(0); };
+      const unexpose = exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
+      say(`exposing "${as}" to mesh ${m.id} as "${m.name}" (port ${m.port})${allow ? "" : "; every member may start it (--allow narrows that)"}; Ctrl+C stops`);
+      // 5.0: running sessions' servers are ended with the command (they were left running)
+      const stop = async () => { unexpose(); await m.stop(); process.exit(0); };
       process.on("SIGINT", stop); process.on("SIGTERM", stop);
       return;
     }
     case "bridge": {
       const server = flag("server");
       if (!server) throw new Error("bridge --server NAME");
-      const m = await createMesh(base);
+      const m = await createMesh(side);
       try {
         const r = await bridgeMcp(m, { server, ...(flag("peer") ? { peer: flag("peer") } : {}) });
         if (r.code === "ended") say(`${server}: the session ended on the other side`);
@@ -79,11 +86,28 @@ async function main() {
       return;
     }
     case "members": {
-      const m = await createMesh(base);
+      const m = await createMesh(side);
       await new Promise((r) => setTimeout(r, 3000));
       for (const x of m.members()) say(`${x.name}\t${x.caps.join(",")}\t${x.near ? "lan" : "remote"}`);
       if (!m.members().length) say("nobody connected");
       await m.stop();
+      return;
+    }
+    case "top": {
+      const m = await createMesh(side);
+      try { await runTop(m); } finally { await m.stop(); }
+      process.exit(0);
+      return;
+    }
+    case "revoke": {
+      const target = argv[1];
+      if (!target) throw new Error("revoke <name|device>");
+      const m = await createMesh(side);
+      try {
+        await new Promise((r) => setTimeout(r, 1500)); // the main process (if one runs) is met first
+        await m.revoke(target);
+        say(`revoked ${target}: members drop it as they meet the founder`);
+      } finally { await m.stop(); }
       return;
     }
     default:
@@ -91,4 +115,9 @@ async function main() {
   }
 }
 
-main().catch((e: Error) => { say(`hromada: ${e.message}`); process.exit(1); });
+main().catch((e: Error & { code?: string }) => {
+  say(`hromada: ${e.message}`);
+  const hint = e.code ? ERROR_HINTS[e.code] : undefined;
+  if (hint) say(`  what to do: ${hint}`);
+  process.exit(1);
+});

@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import * as pvlink from "../src/index.js";
+import * as hromada from "../src/index.js";
 import { checkManifest, makeManifest, PeerNode } from "../src/index.js";
 import { ISSUER_PUB, memoryPair, testDevice } from "../src/testing.js";
 
@@ -14,8 +14,8 @@ const node = (name: string) => { const d = testDevice(name); return { d, n: new 
 const join2 = (a: PeerNode, b: PeerNode) => { const [x, y] = memoryPair(); a.adopt(x); b.adopt(y); };
 
 test("the main export is the core; 5.0: no crawl layer in the package", () => {
-  assert.equal("PeerNode" in pvlink, true);
-  assert.equal("LanNode" in pvlink, false);
+  assert.equal("PeerNode" in hromada, true);
+  assert.equal("LanNode" in hromada, false);
 });
 
 test("a signed manifest: made by the owner, checked, and any change refused", async (t) => {

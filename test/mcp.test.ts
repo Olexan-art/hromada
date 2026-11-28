@@ -1,4 +1,4 @@
-// 4.3: pvlink/mcp - a stdio MCP server on one device, used through a bridge on another; identities for processes open at once.
+// 4.3: hromada/mcp - a stdio MCP server on one device, used through a bridge on another; identities for processes open at once.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";

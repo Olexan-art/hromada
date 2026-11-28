@@ -88,6 +88,8 @@ export class Streams {
     }
     return false;
   }
+  /** 5.0: streams open with a peer now, both ways (for a panel). */
+  count(dev: string): number { let n = 0; for (const k of this.open_.keys()) if (k.startsWith(dev + "|")) n++; return n; }
   data(c: Conn, id: number, d: Uint8Array) {
     const s = this.open_.get(this.key(c.peer!.dev, id));
     if (s && !s.ended) s.push(Buffer.from(d));

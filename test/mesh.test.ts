@@ -1,4 +1,4 @@
-// 4.3: pvlink/mesh - a mesh in three lines: found, invite, join; names and caps; a relay; revocation.
+// 4.3: hromada/mesh - a mesh in three lines: found, invite, join; names and caps; a relay; revocation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -86,7 +86,7 @@ test("two members that cannot reach each other meet in the relay; the founder re
   const r = { relay: { host: "127.0.0.1", port: relay.port }, ...fast };
   const A = await createMesh({ dir: join(d, "a"), name: "founder", ...r }); ms.push(A);
   const B = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`] }), { dir: join(d, "b"), name: "b", ...r }); ms.push(B);
-  const C = await joinMesh(A.createInvite({ addrs: [] }), { dir: join(d, "c"), name: "c", ...r }); ms.push(C); // no address: through the relay only
+  const C = await joinMesh(A.createInvite({ addrs: [] }), { dir: join(d, "c"), name: "c", ...r }); ms.push(C); // no extra address (the invite still carries the founder's LAN ones)
   assert.ok(await until(() => C.members().some((m) => m.name === "founder")), "C reached the founder through the relay");
   assert.ok(await until(() => B.members().some((m) => m.name === "c") && C.members().some((m) => m.name === "b"), 10_000), "B and C met in the relay");
   A.revoke(C.dev);

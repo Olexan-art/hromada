@@ -9,7 +9,7 @@ import { createCipheriv, createDecipheriv } from "node:crypto";
 import { NoiseXX } from "./noise.js";
 import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
-import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type PeerInfo, type Timings } from "./proto.js";
+import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LinkType, type PeerInfo, type Timings } from "./proto.js";
 
 // ---------- one connection ----------
 
@@ -47,6 +47,10 @@ export class Conn {
   /** What the other side said it decodes (0.4.21). */
   caps: string[] = [];
   near = false;
+  /** 5.0: how this connection reached the peer (see LinkType; set by whoever adopted the transport). */
+  link: LinkType = "other";
+  /** 5.0: when the connection opened (ms), for a panel. */
+  openedAt = 0;
   /** What the other side's protocol adds (PROTO_CAPS it said in "hi"). */
   proto: string[] = [];
   /** 3.0: received bytes as the chunks they came in, read without copying the whole buffer at each chunk. */

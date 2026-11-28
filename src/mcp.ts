@@ -11,7 +11,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import type { Mesh, MeshMember } from "./mesh.js";
-import { HromadaError } from "./proto.js";
+import { HromadaError, type PeerInfo } from "./proto.js";
 import type { PvStream } from "./stream.js";
 
 export const MCP_KIND = "pvm-mcp";
@@ -40,8 +40,10 @@ export interface ExposeOptions {
  */
 function header(s: PvStream, then: (v: { head: Record<string, unknown>; rest: Buffer } | null) => void, max = 1024) {
   {
-    let got = Buffer.alloc(0);
-    const done = (v: { head: Record<string, unknown>; rest: Buffer } | null) => { s.off("data", on); s.off("end", end); then(v); };
+    let got = Buffer.alloc(0), over = false;
+    // 5.0: a header that never comes does not hold a session slot open (10 s)
+    const timer = setTimeout(() => done(null), 10_000); timer.unref?.();
+    const done = (v: { head: Record<string, unknown>; rest: Buffer } | null) => { if (over) return; over = true; clearTimeout(timer); s.off("data", on); s.off("end", end); then(v); };
     const end = () => done(null);
     const on = (d: Buffer) => {
       got = Buffer.concat([got, d]);
@@ -67,36 +69,50 @@ export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
   const servers = exposed.get(mesh) ?? new Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>();
   if (!exposed.has(mesh)) {
     exposed.set(mesh, servers);
-    mesh.node.onStream(MCP_KIND, (peer, s) => header(s, (h) => session(mesh, servers, peer.dev, s, h)));
+    mesh.node.onStream(MCP_KIND, (peer, s) => header(s, (h) => session(mesh, servers, peer, s, h)));
   }
   if (servers.has(o.as)) throw new HromadaError("taken", `${o.as} is exposed already`);
   servers.set(o.as, { o, live: new Set() });
   mesh.advertise({ caps: [...new Set([...mesh.caps, "mcp:" + o.as])] });
   return () => {
     const x = servers.get(o.as); servers.delete(o.as);
-    for (const c of x?.live ?? []) c.kill();
+    for (const c of x?.live ?? []) killTree(c);
     mesh.advertise({ caps: mesh.caps.filter((c) => c !== "mcp:" + o.as) });
   };
 }
 const exposed = new WeakMap<Mesh, Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>>();
 
-function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>, dev: string, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
-  const name = typeof h?.head.mcp === "string" ? h.head.mcp : "", x = servers.get(name);
+/**
+ * 5.0: ends a session's server and whatever it started. With `shell: true` the child is the shell: on Windows `kill()` ended
+ * cmd.exe and left the server itself running; now the whole tree goes (taskkill /T), and on other systems the process group.
+ */
+export function killTree(c: ChildProcess) {
+  if (c.exitCode !== null || c.signalCode !== null || c.pid === undefined) return;
+  if (process.platform === "win32") {
+    try { spawn("taskkill", ["/pid", String(c.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => c.kill()); } catch { c.kill(); }
+  } else { try { process.kill(-c.pid, "SIGTERM"); } catch { c.kill(); } }
+}
+
+function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>, peer: PeerInfo, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
+  const dev = peer.dev, name = typeof h?.head.mcp === "string" ? h.head.mcp : "", x = servers.get(name);
+  // 5.0: only a member (never an invite's guest identity, which the node refuses streams too)
   const member: MeshMember | undefined = mesh.members().find((m) => m.dev === dev);
-  const who = member?.name || dev.slice(0, 8);
-  if (!h || !x || s.ended) { if (!s.ended) s.end(); return; }
+  const who = peer.name || dev.slice(0, 8);
+  if (!h || !x || s.ended || !member) { if (!s.ended) s.end(); return; }
   const o = x.o;
-  if ((o.allow && !o.allow.includes(dev) && !(member && o.allow.includes(member.name))) || x.live.size >= (o.maxSessions ?? 8)) {
+  // 5.0: `allow` names a device id or the name in the member's credential (signed by the founder, unique in the mesh) -
+  // not the name a member advertises about itself, which any member can set to another's
+  if ((o.allow && !o.allow.includes(dev) && !o.allow.includes(peer.name)) || x.live.size >= (o.maxSessions ?? 8)) {
     o.onSession?.({ member: who, event: "refused" }); s.end(); return;
   }
-  const child = o.args ? spawn(o.cmd, o.args, { cwd: o.cwd, env: o.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] })
-    : spawn(o.cmd, { cwd: o.cwd, env: o.env ?? process.env, shell: true, stdio: ["pipe", "pipe", "pipe"] });
+  const base = { cwd: o.cwd, env: o.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" };
+  const child = o.args ? spawn(o.cmd, o.args, base) : spawn(o.cmd, { ...base, shell: true });
   x.live.add(child);
   o.onSession?.({ member: who, event: "start" });
   child.stdin!.on("error", () => {});
   if (h.rest.length) child.stdin!.write(h.rest);
   s.on("data", (d: Buffer) => child.stdin!.write(d));
-  s.on("end", () => { child.stdin!.end(); setTimeout(() => child.kill(), 2000).unref(); });
+  s.on("end", () => { child.stdin!.end(); setTimeout(() => killTree(child), 2000).unref(); });
   into(child.stdout!, s);
   child.stderr!.on("data", (d: Buffer) => o.stderr?.write(d));
   const done = (code: number | null) => { if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
