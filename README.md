@@ -10,7 +10,10 @@
 Your laptop, your GPU box and your Raspberry Pi find each other (LAN, NAT holepunching or a relay), prove who they are,
 and talk end-to-end encrypted: calls, streams, files. No server of yours, no open port, no tunnel service, no account.
 
-<!-- demo: hromada-demo.gif - init on one computer, join on another, an MCP server used from the laptop, `hromada top` -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-two-computers-dark.gif">
+  <img alt="Two computers: hromada init and invite on gpu-box, join, members and top on the laptop" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-two-computers-light.gif">
+</picture>
 
 ```ts
 import { createMesh, joinMesh } from "hromada/mesh";
@@ -22,6 +25,8 @@ const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); //
 ```
 
 ## Use a local MCP server from another computer
+
+<img alt="hromada mcp expose on gpu-box; the laptop's AI client reaches it through hromada mcp bridge" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-mcp.gif">
 
 ```sh
 # on the computer that has the MCP server
@@ -57,6 +62,7 @@ is connected, how (LAN, direct, DHT, relay), the round trip and MB/s; the founde
 | File, one machine | 195 MB/s | 100 MB of random bytes, disk to disk with SHA-256, 1 MB chunks, 16 in flight |
 | File over a 50 ms round trip | 107 MB/s | the same through a local proxy that holds every byte 25 ms each way |
 | Framing overhead | 0.1 % | bytes on the wire per byte of file |
+| Relay -> direct, two real computers | direct 0.5 s after LAN discovery started; 0 of 33 calls lost during the switch | two Windows PCs on one Wi-Fi, `tools/field-check` |
 
 Reproduce: `npm ci && npx tsx bench/wire.ts 400` (add `xchacha` for the JS cipher) and
 `npx tsx bench/files.ts <a 100 MB file> 50 16 1024` (round trip ms, window, chunk KB). Between two computers each side
