@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.1.0 - unreleased
+## 5.1.0 - 2026-11-28
 
 - **hideIdentity** (hs3): the private hello with a pre-shared key - Noise XXpsk0, checked against every XXpsk vector of
   snow and cacophony. The responder checks the initiator holds the key on message 1, before it writes anything about
