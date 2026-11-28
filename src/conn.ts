@@ -20,6 +20,9 @@ export interface Wire {
   /** 3.7: read backpressure, when the transport has it (a TCP socket and a Hyperswarm stream do) */
   pause?(): unknown;
   resume?(): unknown;
+  /** 3.8: one write for a frame's parts, when the transport has it */
+  cork?(): unknown;
+  uncork?(): unknown;
   on(ev: "data", f: (d: Buffer) => void): unknown;
   on(ev: "close" | "error" | "drain", f: (e?: unknown) => void): unknown;
   setNoDelay?(v: boolean): unknown;
@@ -63,8 +66,15 @@ export class Conn {
    */
   sendFileChunk(id: number, index: number, data: Uint8Array) {
     if (!this.sendKey || this.ended) return;
+    if (this.native && !this.outQ.length) { this.sealChunk(id, index, data); return; }
     this.outQ.push([id, index, data]);
     if (!this.outLater) { this.outLater = true; setImmediate(() => this.flushOut()); }
+  }
+  private sealChunk(id: number, index: number, data: Uint8Array) {
+    this.rekeyIfDue();
+    const head = new Uint8Array(10), v = new DataView(head.buffer);
+    head[0] = 0x01; head[1] = 2; v.setUint32(2, id >>> 0); v.setUint32(6, index >>> 0);
+    this.sealParts([head, data]);
   }
   private outQ: Array<[number, number, Uint8Array]> = [];
   private outLater = false;
@@ -74,10 +84,7 @@ export class Conn {
     while (this.outQ.length && !this.ended && this.sendKey) {
       if (performance.now() - t0 > BUDGET_MS) { this.outLater = true; setImmediate(() => this.flushOut()); return; }
       const [id, index, data] = this.outQ.shift()!;
-      this.rekeyIfDue();
-      const head = new Uint8Array(10), v = new DataView(head.buffer);
-      head[0] = 0x01; head[1] = 2; v.setUint32(2, id >>> 0); v.setUint32(6, index >>> 0);
-      this.seal(concat(head, data));
+      this.sealChunk(id, index, data);
     }
     if (this.ended) this.outQ.length = 0;
   }
@@ -144,13 +151,23 @@ export class Conn {
 
   /** 3.2: what went through this connection (the node adds them up in stats()). */
   stat = { rxFrames: 0, rxBytes: 0, txFrames: 0, txBytes: 0, rekeys: 0 };
-  private frame(payload: Uint8Array) {
+  private frame(payload: Uint8Array) { this.frameParts([payload]); }
+  /**
+   * 3.8: a frame from its parts without joining them: the length, then each part, corked into one write where the
+   * transport can (a 1 MB chunk is no longer copied three times on its way out).
+   */
+  private frameParts(parts: Uint8Array[]) {
     if (this.ended) return;
-    this.stat.txFrames++; this.stat.txBytes += 4 + payload.length;
-    const head = new Uint8Array(4);
-    new DataView(head.buffer).setUint32(0, payload.length);
-    if (this.sock.write(concat(head, payload)) === false) this.blocked = true;
+    let len = 0; for (const p of parts) len += p.length;
+    this.stat.txFrames++; this.stat.txBytes += 4 + len;
+    const head = Buffer.allocUnsafe(4); head.writeUInt32BE(len, 0);
+    this.sock.cork?.();
+    let ok: unknown = this.sock.write(head);
+    for (const p of parts) ok = this.sock.write(p);
+    this.sock.uncork?.();
+    if (ok === false) this.blocked = true;
   }
+  private sentUnderKey = 0;
   /** pvlink 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
   drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
   private nonce(n: bigint): Uint8Array { const b = new Uint8Array(24); new DataView(b.buffer).setBigUint64(16, n); return b; }
@@ -160,17 +177,24 @@ export class Conn {
     this.rekeyIfDue();
     this.seal(utf8(JSON.stringify(m)));
   }
-  private seal(pt: Uint8Array) {
-    if (!this.native) return this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(pt));
+  private seal(pt: Uint8Array) { this.sealParts([pt]); }
+  /** The plaintext as parts (a small head and a large body): with aead2 each is encrypted and written as it is. */
+  private sealParts(parts: Uint8Array[]) {
+    for (const p of parts) this.sentUnderKey += p.length;
+    if (!this.native) return this.frame(xchacha20poly1305(this.sendKey!, this.nonce(this.sendN++)).encrypt(parts.length === 1 ? parts[0]! : concat(...parts)));
     const c = createCipheriv("aes-256-gcm", this.sendKey!, nonce12(this.sendN++), { authTagLength: 16 });
-    this.frame(Buffer.concat([c.update(pt), c.final(), c.getAuthTag()]));
+    const out = parts.map((p) => c.update(p)); c.final(); // GCM's final gives no bytes
+    out.push(c.getAuthTag());
+    this.frameParts(out);
   }
   private unseal(f: Uint8Array): Uint8Array {
     if (!this.native) return xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f);
     if (f.length < 16) throw new Error("short frame");
     const d = createDecipheriv("aes-256-gcm", this.recvKey!, nonce12(this.recvN++), { authTagLength: 16 });
     d.setAuthTag(f.subarray(f.length - 16));
-    return Buffer.concat([d.update(f.subarray(0, f.length - 16)), d.final()]);
+    const pt = d.update(f.subarray(0, f.length - 16));
+    d.final(); // throws when the tag does not verify; gives no bytes for GCM
+    return pt;
   }
   /** Both sides decide from the hellos (confirmed under the key in hi) whether the frames are aead2. */
   private keysReady(send: Uint8Array, recv: Uint8Array) {
@@ -183,17 +207,18 @@ export class Conn {
     this.rekeyIfDue();
     const head = new Uint8Array(11), v = new DataView(head.buffer);
     head[0] = 0x01; head[1] = 1; v.setUint32(2, crawlId >>> 0); v.setUint32(6, batch >>> 0); head[10] = b.codec & 0xff;
-    this.seal(concat(head, b.payload));
+    this.sealParts([head, b.payload]);
   }
   /** rk1: after REKEY_FRAMES frames or REKEY_MS, "rk" goes under the old key and the next frames under a key derived from it. */
   private rekeyIfDue() {
     if (!this.ready || !this.proto.includes("rk1")) return;
-    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs) return;
+    // 3.8: also after 16 GiB under one key (AES-GCM's safe volume is far above it; at 500 MB/s five minutes is 150 GB)
+    if (this.sendN < this.tm.rekeyFrames && Date.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < 16 * 1024 ** 3) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
     this.stat.rekeys++;
     const old = this.sendKey!;
     this.sendKey = hkdf(sha256, old, undefined, utf8(TAG + " rekey"), 32); old.fill(0); // 3.7: an old key does not stay in memory
-    this.sendN = 0n; this.sendKeyAt = Date.now();
+    this.sendN = 0n; this.sendKeyAt = Date.now(); this.sentUnderKey = 0;
   }
 
   private data(d: Uint8Array) {
@@ -235,7 +260,7 @@ export class Conn {
     return out;
   }
   private take(n: number): Uint8Array {
-    if (this.parts[0].length >= n) { const p = this.parts[0], out = p.slice(0, n); if (p.length === n) this.parts.shift(); else this.parts[0] = p.subarray(n); this.have -= n; return out; }
+    if (this.parts[0].length >= n) { const p = this.parts[0], out = p.subarray(0, n); if (p.length === n) this.parts.shift(); else this.parts[0] = p.subarray(n); this.have -= n; return out; }
     const out = new Uint8Array(n); let o = 0;
     while (o < n) { const p = this.parts[0], k = Math.min(p.length, n - o); out.set(p.subarray(0, k), o); o += k; if (k === p.length) this.parts.shift(); else this.parts[0] = p.subarray(k); }
     this.have -= n; return out;
@@ -385,7 +410,14 @@ export class Conn {
     const n = this.noise!;
     let payload: Uint8Array;
     try { payload = n.read(f); } catch { return this.end("bad_proof"); }
+    // 3.8: message 1 (the initiator's first) carries no payload
+    if (!n.initiator && n.reads === 1 && payload.length) return this.end("bad_proof");
     if (this.privateFlow && payload.length) { const code = this.takeCred(payload); if (code) return this.end(code); }
+    // 3.8: the peer's Noise static key must be its credential's device key BEFORE this side answers - in a private flow
+    // the answer carries this side's credential, and an active man in the middle who sent someone else's valid
+    // credential with his own key would otherwise have received it before the check at the end
+    if (this.peerHello && n.remoteStatic && Buffer.compare(Buffer.from(n.remoteStatic), Buffer.from(ed25519.utils.toMontgomery(this.peerHello.devPub))) !== 0) return this.end("bad_proof");
+    if (this.privateFlow && n.writes && !this.peerHello && n.remoteStatic) return this.end("bad_cred");
     // in a private flow, this side's credential goes in its Noise payload (message 2 or 3), after the peer's was checked
     try { if (n.writes) this.frame(n.write(this.privateFlow ? utf8(JSON.stringify({ cred: this.me.cred, csig: this.me.csig })) : undefined)); } catch { return this.end("bad_proof"); }
     if (!n.done) return;

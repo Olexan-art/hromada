@@ -61,6 +61,7 @@ export class PeerNode {
   }
 
   async start(): Promise<void> {
+    this.alive = true;
     this.server = net.createServer((s) => this.adopt(s, true, s.remoteAddress ?? ""));
     await new Promise<void>((r) => this.server!.listen(0, () => r()));
     this.port = (this.server.address() as net.AddressInfo).port;
@@ -105,7 +106,7 @@ export class PeerNode {
       const t = setTimeout(() => { s.destroy(); resolve(null); }, 10_000);
       s.once("error", () => { clearTimeout(t); resolve(null); });
       s.once("connect", () => {
-        clearTimeout(t); const c = this.adopt(s, true); if (!c) return resolve(null); const ready = c.onReady; c.onReady = (x) => { ready(x); resolve(x.peer); }; const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); resolve(null); }; });
+        clearTimeout(t); const c = this.adopt(s, true); if (!c) return resolve(null); const ready = c.onReady; c.onReady = (x) => { ready(x); if (x.peer && this.o.reconnect && this.alive) this.remember(x.peer.dev, host, port); resolve(x.peer); }; const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); resolve(null); }; });
     });
   }
 
@@ -154,6 +155,7 @@ export class PeerNode {
       if (x.peer && this.byDev.get(x.peer.dev) === x) { this.byDev.delete(x.peer.dev); safely(() => this.o.onPeers?.(this.peers()), undefined); }
       const gone = !!x.peer && !this.byDev.has(x.peer.dev);
       this.files.connEnded(x, gone);
+      if (gone && x.peer) this.redialLater(x.peer.dev);
       this.connEnded(x, gone);
     };
     return c;
@@ -187,7 +189,39 @@ export class PeerNode {
   protoOf(dev: string): string[] { return this.byDev.get(dev)?.proto ?? []; }
   capsOf(dev: string): string[] { return this.byDev.get(dev)?.caps ?? []; }
 
+  /**
+   * 3.8 (`reconnect`): a peer this node dialled is remembered (in memory, never reported), and when it goes it is dialled
+   * again - after 1 s, then twice as long each time up to `reconnect.maxDelayMs` (60 s) - until it is back, `forget(dev)`
+   * is called, or the node stops. For a computer whose lid closes and opens, or a network that comes and goes.
+   */
+  private remembered = new Map<string, { host: string; port: number; delay: number; timer: ReturnType<typeof setTimeout> | null }>();
+  private alive = false;
+  private remember(dev: string, host: string, port: number) {
+    const r = this.remembered.get(dev);
+    if (r?.timer) clearTimeout(r.timer);
+    this.remembered.set(dev, { host, port, delay: 1000, timer: null });
+  }
+  private redialLater(dev: string) {
+    const r = this.remembered.get(dev); if (!r || !this.alive || r.timer) return;
+    const max = typeof this.o.reconnect === "object" ? this.o.reconnect.maxDelayMs ?? 60_000 : 60_000;
+    r.timer = setTimeout(async () => {
+      r.timer = null;
+      if (!this.alive || this.remembered.get(dev) !== r || this.byDev.get(dev)?.open) return;
+      const back = await this.connect(r.host, r.port);
+      if (back?.dev === dev) { r.delay = 1000; return; }
+      r.delay = Math.min(r.delay * 2, max);
+      this.redialLater(dev);
+    }, r.delay);
+  }
+  /** 3.8: stop dialling a remembered peer again. */
+  forget(dev: string) { const r = this.remembered.get(dev); if (r?.timer) clearTimeout(r.timer); this.remembered.delete(dev); }
+  /** 3.8: the devices this node would dial again if they went (never their addresses). */
+  rememberedPeers(): string[] { return [...this.remembered.keys()]; }
+
   async stop(): Promise<void> {
+    this.alive = false;
+    for (const r of this.remembered.values()) if (r.timer) clearTimeout(r.timer);
+    this.remembered.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     for (const c of this.conns) c.end("closed");

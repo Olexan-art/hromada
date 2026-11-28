@@ -67,6 +67,10 @@ export class NoiseXX {
   }
   private dh(priv: Uint8Array, pub: Uint8Array) { return x25519.getSharedSecret(priv, pub); }
   /** Is it this side's turn to write? */
+  /** The peer's static key once a message has carried it (message 2 for the initiator, 3 for the responder). */
+  get remoteStatic(): Uint8Array | null { return this.rs; }
+  /** How many messages this side has read. */
+  get reads(): number { return this.initiator ? Math.floor(this.step / 2) : Math.ceil(this.step / 2); }
   get writes() { return this.done === null && (this.step % 2 === 0) === this.initiator; }
 
   write(payload: Uint8Array = new Uint8Array(0)): Uint8Array {

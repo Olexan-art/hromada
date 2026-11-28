@@ -80,3 +80,30 @@ test("an announcement with a port that is not a port is dropped (it threw inside
   assert.doesNotThrow(() => (A as any).heard(Buffer.from(JSON.stringify({ p: "pv-lan", v: 1, d: "zzzz", port: 70000 })), "127.0.0.1"));
   assert.doesNotThrow(() => (A as any).heard(Buffer.from(JSON.stringify({ p: "pv-lan", v: 1, d: "zzzz", port: -1 })), "127.0.0.1"));
 });
+
+test("private hello: someone else's valid credential with the attacker's own key is refused (checked before this side's credential goes out)", async (t) => {
+  for (let k = 0; k < 6; k++) { // both roles come up over a few tries (who starts depends on random challenges)
+    const real = testDevice("real"), thief = testDevice("thief");
+    const forged = { ...real, devSeed: thief.devSeed } as ReturnType<typeof testDevice>;
+    const { A, B } = pair({ privateHello: true }, { privateHello: true }, testDevice("honest"), forged);
+    t.after(async () => { await A.stop(); await B.stop(); });
+    const [wa, wb] = memoryPair(); A.adopt(wa); B.adopt(wb);
+    assert.ok(await until(() => A.refused.includes("bad_proof") || A.refused.includes("bad_cred") || B.refused.length > 0));
+    assert.equal(A.peers().length, 0);
+  }
+});
+
+test("reconnect: a peer this node dialled is dialled again when its connection drops, until forgotten", async (t) => {
+  const { A, B } = pair({ reconnect: { maxDelayMs: 500 } }, {});
+  await B.start(); await A.start(); t.after(async () => { await A.stop(); await B.stop(); });
+  assert.ok(await A.connect("127.0.0.1", B.port));
+  const dev = A.peers()[0].dev;
+  assert.deepEqual(A.rememberedPeers(), [dev]);
+  for (const c of (B as any).conns) c.end("closed"); // the network drops: B is still there
+  assert.ok(await until(() => A.peers().length === 0, 2000));
+  assert.ok(await until(() => A.peers().length === 1, 4000), "dialled again");
+  A.forget(dev);
+  for (const c of (B as any).conns) c.end("closed");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(A.peers().length, 0, "forgotten: not dialled again");
+});

@@ -1,6 +1,6 @@
 # pvlink wire protocol
 
-Version of this document: the protocol as pvlink 3.2 speaks it (unchanged on the wire since 3.1.1). The wire protocol is `pv-lan/1`; the additions of
+Version of this document: the protocol as pvlink 3.8 speaks it. The wire protocol is `pv-lan/1`; the additions of
 3.0 and 3.1 are negotiated on top of it (below). Package versions and protocol versions are different numbers.
 
 ## 1. Transports and discovery
@@ -84,7 +84,7 @@ A peer is known by `dev`, never by its address. There is no revocation yet: a cr
 Each frame after the proof is `XChaCha20-Poly1305(key, nonce, plaintext)`, the nonce being 16 zero bytes followed by a
 u64 BE counter per direction, starting at 0. A frame that does not decrypt ends the connection (`bad_frame`).
 
-**rk1 (rekey).** After 100 000 frames or 5 minutes in one direction, the sender sends `{"t":"rk"}` under the old key and
+**rk1 (rekey).** After 100 000 frames, 5 minutes or (3.8) 16 GiB in one direction, the sender sends `{"t":"rk"}` under the old key and
 continues with `key' = HKDF-SHA256(key, no salt, "pv-lan/1 rekey", 32)`, counter reset to 0. One-way: the old key cannot be
 computed from the new one, so a key taken from memory later does not read the frames sent before it.
 
@@ -168,4 +168,5 @@ path, and answers `fileDone`. A part that does not match is removed.
 - The open hello, hs2 included, is in the clear: a passive observer sees the credentials. The private hello (3.6) removes
   that and is turned on once the telemetry shows no older peers (it refuses peers without hs2).
 - The LAN announcement carries the device id in the clear. Planned: a rotating token.
-- No credential revocation; expiry is checked once, at connection time.
+- Revocation is the application's list (`isRevoked`), checked at the handshake and with every heartbeat, as `exp` is; no
+  revocation list travels in the protocol yet.

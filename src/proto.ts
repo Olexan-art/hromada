@@ -133,6 +133,8 @@ export interface LanOptions {
   privateHello?: boolean;
   /** 3.7: a credential the application has revoked: refused at the handshake and checked again with every heartbeat (`revoked`). */
   isRevoked?: (peer: PeerInfo) => boolean;
+  /** 3.8: dial a peer this node dialled again when it goes, with a growing wait (1 s doubling to 60 s). */
+  reconnect?: boolean | { maxDelayMs?: number };
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }

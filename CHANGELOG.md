@@ -3,6 +3,23 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.8.0 - 2026-11-28
+
+From a second outside review:
+
+- Private hello: the peer's Noise static key is checked against its credential before this side answers - before, the
+  initiator sent its own credential in message 3 and only then compared, so an active man in the middle holding someone
+  else's valid credential received it. Message 1 must carry no payload.
+- AES-GCM: a key also moves on after 16 GiB (frames and minutes alone allowed 100+ GB under one key at full speed).
+- Files: a chunk must be exactly its size (a short one moved the whole prefix past a hole); a negative `contig` is ignored;
+  `sendFile(..., { sha256 })` skips reading the whole file before the first byte when the caller knows the hash.
+- Zero-copy sending and receiving: a frame's parts are encrypted and written as they are, corked (`Wire.cork`/`uncork`);
+  no `Buffer.concat` around AES-GCM, no copy of a frame that arrived in one piece; file chunks sealed at once with aead2.
+  `bench/wire.ts` (two processes, 1 MB blocks, no disk): 528 -> 589 MB/s with a window of 32, 630 MB/s with 64; the JS
+  XChaCha path 129 MB/s.
+- `reconnect`: a peer this node dialled is dialled again when it goes (1 s doubling to 60 s), `forget(dev)`,
+  `rememberedPeers()`.
+
 ## 3.7.1 - 2026-11-28
 
 - `aead2` is AES-256-GCM, not ChaCha20-Poly1305: Electron's BoringSSL has no ChaCha20-Poly1305 in `createCipheriv`

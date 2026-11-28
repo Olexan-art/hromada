@@ -61,7 +61,7 @@ export class FileService {
       let have = 0;
       if (pst && sst) {
         const s = await readFile(entry.side, "utf8").then((t) => JSON.parse(t) as Partial<FileMeta> & { contig?: unknown }, () => null);
-        if (s && s.sha256 === meta.sha256 && s.size === meta.size && s.chunk === meta.chunk && Number.isSafeInteger(s.contig))
+        if (s && s.sha256 === meta.sha256 && s.size === meta.size && s.chunk === meta.chunk && Number.isSafeInteger(s.contig) && (s.contig as number) >= 0)
           have = Math.min(Math.floor(Math.min(s.contig as number, pst.size) / meta.chunk) * meta.chunk, meta.size);
       }
       const fsx = await statfs(dirname(path)).catch(() => null);
@@ -113,7 +113,8 @@ export class FileService {
     const key = c.peer!.dev + "|" + id, r = this.incoming.get(key);
     if (!r || r.conn !== c || !r.fh) return;
     const at = i * r.meta.chunk;
-    if (at + data.length > r.meta.size || data.length > r.meta.chunk) { this.incoming.delete(key); void this.park(r); return; }
+    // 3.8: a chunk is exactly its size (the last one what is left): a short one would move the whole prefix past a hole
+    if (data.length !== Math.min(r.meta.chunk, r.meta.size - at) || at >= r.meta.size && r.meta.size > 0) { this.incoming.delete(key); void this.park(r); return; }
     if (r.inOrder && at === r.hashedTo) { r.hash.update(data); r.hashedTo += data.length; } else r.inOrder = false;
     const p: Promise<void> = r.fh.write(data, 0, data.length, at).then(
       () => {
@@ -144,7 +145,7 @@ export class FileService {
    * refuses), then sent in chunks with `window` in flight, each acknowledged, resumed where an earlier try ended, and
    * checked whole by the peer at the end.
    */
-  async sendFile(dev: string, src: string, o: { name?: string; mime?: string; chunk?: number; window?: number; timeoutMs?: number } = {}): Promise<FileResult> {
+  async sendFile(dev: string, src: string, o: { name?: string; mime?: string; chunk?: number; window?: number; timeoutMs?: number; /** 3.8: the file's SHA-256 when the caller knows it (no reading the whole file before the first byte goes) */ sha256?: string } = {}): Promise<FileResult> {
     const t0 = Date.now(), c = this.conn(dev), timeout = o.timeoutMs ?? 30_000;
     const done = (ok: boolean, code?: string, bytes = 0, resumedFrom = 0): FileResult => ({ ok, ...(code ? { code } : {}), bytes, resumedFrom, ms: Date.now() - t0 });
     if (!c?.open) return done(false, "gone");
@@ -153,10 +154,11 @@ export class FileService {
     let fh: FileHandle;
     try { fh = await open(src, "r"); } catch { return done(false, "io"); }
     try {
-      const size = (await fh.stat()).size, h = createHash("sha256"), buf = Buffer.alloc(chunk);
-      for (let at = 0; ;) { const { bytesRead } = await fh.read(buf, 0, chunk, at); if (!bytesRead) break; h.update(buf.subarray(0, bytesRead)); at += bytesRead; }
+      const size = (await fh.stat()).size;
+      let sha = o.sha256 && /^[0-9a-f]{64}$/.test(o.sha256) ? o.sha256 : "";
+      if (!sha) { const h = createHash("sha256"), buf = Buffer.allocUnsafe(chunk); for (let at = 0; ;) { const { bytesRead } = await fh.read(buf, 0, chunk, at); if (!bytesRead) break; h.update(buf.subarray(0, bytesRead)); at += bytesRead; } sha = h.digest("hex"); }
       const id = this.nextFileId++ >>> 0;
-      const meta: FileMeta = { id, name: o.name ?? src.split(/[\\/]/).pop()!, mime: o.mime ?? "application/octet-stream", size, sha256: h.digest("hex"), chunk };
+      const meta: FileMeta = { id, name: o.name ?? src.split(/[\\/]/).pop()!, mime: o.mime ?? "application/octet-stream", size, sha256: sha, chunk };
       const reply = this.waitFile(dev + "|fileReply|" + id, timeout);
       c.send({ t: "fileOffer", f: meta });
       const r = await reply;
@@ -167,7 +169,7 @@ export class FileService {
       // 3.7: one chunk that fails stops the others at once (they waited for their own timeouts, 30 s each)
       const fail = () => { if (failed) return; failed = true; const pre = dev + "|ack|" + id + "|"; for (const [k, w] of this.fileWaits) if (k.startsWith(pre)) { this.fileWaits.delete(k); w(null); } };
       const one = async (i: number) => {
-        const data = Buffer.alloc(Math.min(chunk, size - i * chunk));
+        const data = Buffer.allocUnsafe(Math.min(chunk, size - i * chunk)); // filled by the read below
         const { bytesRead } = await fh.read(data, 0, data.length, i * chunk);
         if (bytesRead !== data.length) { fail(); return; } // the file changed under us
         const ack = this.waitFile(dev + "|ack|" + id + "|" + i, timeout);
