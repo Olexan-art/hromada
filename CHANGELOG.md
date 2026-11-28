@@ -3,6 +3,13 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.3.0 - 2026-11-28
+
+- `PvlinkError` with a stable `code`; the code types `FileCode` and `TaskCode`; no `any` left in the sources.
+- `test/compat.test.ts`: the real code of v2.0.0, v3.0.0, v3.1.0 and v3.1.1, taken from git, connects to this version both
+  ways and exchanges pages (and files with 3.1.x). Add each released tag to the list.
+- Biome lint (`npm run lint`), clean.
+
 ## 3.2.0 - 2026-11-28
 
 - `timings` per node (`pingMs`, `silentMs`, `rekeyFrames`, `rekeyMs`); `lanTimings` and `rekeyTimings` are deprecated

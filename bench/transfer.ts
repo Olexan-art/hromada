@@ -13,7 +13,7 @@ const recs = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => J
 // a stand-in codec (the protocol does not care what is inside a block): JSON lines, brotli
 const blocks: Block[] = [];
 for (let i = 0; blocks.length < N; i = (i + 50) % recs.length) blocks.push({ codec: 99, payload: brotliCompressSync(Buffer.from(recs.slice(i, i + 50).map((r) => JSON.stringify(r)).join("\n"))) });
-const codec = { caps: ["rp99"], decode: (b: Block) => Array.from({ length: 50 }, () => ({})) };
+const codec = { caps: ["rp99"], decode: (_b: Block) => Array.from({ length: 50 }, () => ({})) };
 
 function device(name: string) {
   const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed));

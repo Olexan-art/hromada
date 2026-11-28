@@ -127,6 +127,15 @@ export function safeName(name: string): string {
   return n || "file";
 }
 
+/** 3.2: the codes a file transfer ends with (FileResult.code); a newer peer may answer a code not listed here. */
+export type FileCode = "gone" | "unsupported" | "io" | "timeout" | "refused" | "too_large" | "bad_offer" | "exists" | "bad_path" | "no_space" | "busy" | "duplicate" | "checksum";
+/** 3.2: the codes a task ends with (TaskEnd.code). */
+export type TaskCode = "gone" | "stalled" | "busy" | "failed" | "refused" | "duplicate";
+/** 3.2: what pvlink throws (rarely: most outcomes are codes in results); `code` is stable, the message is not. */
+export class PvlinkError extends Error {
+  constructor(readonly code: string, message?: string) { super(message ?? code); this.name = "PvlinkError"; }
+}
+
 /** Why a connection was refused or ended: codes only, never an address. */
 export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer";
 
@@ -177,9 +186,11 @@ export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[],
   let bytes: Uint8Array, sig: Uint8Array;
   try { bytes = fromB64url(cred); sig = fromB64url(csig); } catch { return { code: "bad_cred" }; }
   if (bytes.length > 8192) return { code: "bad_cred" };
-  let c: any;
-  try { c = JSON.parse(fromUtf8(bytes)); } catch { return { code: "bad_cred" }; }
-  if (!c || c.v !== 2 || typeof c.owner !== "string" || !/^[0-9a-f]{32}$/.test(c.owner) || typeof c.dev !== "string" || typeof c.exp !== "number") return { code: "bad_cred" };
+  let parsed: unknown;
+  try { parsed = JSON.parse(fromUtf8(bytes)); } catch { return { code: "bad_cred" }; }
+  if (!isObj(parsed)) return { code: "bad_cred" };
+  const c = parsed as { v?: unknown; owner?: unknown; dev?: unknown; exp?: unknown; name?: unknown; anon?: unknown };
+  if (c.v !== 2 || typeof c.owner !== "string" || !/^[0-9a-f]{32}$/.test(c.owner) || typeof c.dev !== "string" || typeof c.exp !== "number" || !Number.isFinite(c.exp)) return { code: "bad_cred" };
   let devPub: Uint8Array;
   try { devPub = fromB64url(c.dev); } catch { return { code: "bad_cred" }; }
   if (devPub.length !== 32) return { code: "bad_cred" };
@@ -188,7 +199,7 @@ export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[],
   if (exp <= now) return { code: "expired" };
   return { peer: { dev: b64url(devPub), owner: c.owner, name: typeof c.name === "string" ? c.name.slice(0, 80) : "", ...(c.anon === true ? { anon: true } : {}) }, devPub };
 }
-const devOf = (s: LanSelf): string => { try { return JSON.parse(fromUtf8(fromB64url(s.cred))).dev ?? ""; } catch { return ""; } };
+const devOf = (s: LanSelf): string => { try { const c: unknown = JSON.parse(fromUtf8(fromB64url(s.cred))); return isObj(c) && typeof c.dev === "string" ? c.dev : ""; } catch { return ""; } };
 
 // ---------- one connection ----------
 
@@ -409,9 +420,11 @@ class Conn {
   }
 
   private hello(f: Uint8Array) {
-    let h: any;
-    try { h = JSON.parse(fromUtf8(f)); } catch { return this.end("bad_hello"); }
-    if (!h || h.p !== "pv-lan" || h.v !== LAN_PROTO || typeof h.cred !== "string" || typeof h.csig !== "string" || typeof h.eph !== "string" || typeof h.ch !== "string") return this.end("bad_hello");
+    let parsed: unknown;
+    try { parsed = JSON.parse(fromUtf8(f)); } catch { return this.end("bad_hello"); }
+    if (!isObj(parsed)) return this.end("bad_hello");
+    const h = parsed as { p?: unknown; v?: unknown; cred?: unknown; csig?: unknown; eph?: unknown; ch?: unknown; x?: unknown };
+    if (h.p !== "pv-lan" || h.v !== LAN_PROTO || typeof h.cred !== "string" || typeof h.csig !== "string" || typeof h.eph !== "string" || typeof h.ch !== "string") return this.end("bad_hello");
     const r = checkPeerCred(h.cred, h.csig, this.issuers, this.now());
     if ("code" in r) return this.end(r.code);
     let eph: Uint8Array, ch: Uint8Array;
@@ -463,6 +476,8 @@ class Conn {
 
 // ---------- the node ----------
 
+/** The answers a file transfer waits for (fileReply, fileAck, fileDone), as checked by checkMsg. */
+type FileWaitMsg = { t: string; ok?: boolean; code?: string; have?: number; id?: number; i?: number };
 interface Running { conn: Conn; onPage: (rec: unknown) => void; resolve: (e: TaskEnd) => void; n: number }
 /** A file coming in: written to `part` (with `side` naming the file), renamed to `path` when it checks out. */
 interface Incoming { conn: Conn; meta: FileMeta; path: string; part: string; side: string; fh: FileHandle | null; overwrite: boolean; writes: Set<Promise<void>>; bad: boolean; hash: ReturnType<typeof createHash>; hashedTo: number; inOrder: boolean }
@@ -509,13 +524,16 @@ export class LanNode {
 
   /** An announcement: connect to a computer not yet connected (the one with the lower id dials, so one connection results). */
   private heard(msg: Buffer, host: string) {
-    let a: any; try { a = JSON.parse(msg.toString()); } catch { return; }
+    let parsed: unknown; try { parsed = JSON.parse(msg.toString()); } catch { return; }
     const me = this.o.self();
-    if (!me || !a || a.p !== "pv-lan" || a.v !== LAN_PROTO || typeof a.d !== "string" || !Number.isInteger(a.port)) return;
+    if (!isObj(parsed)) return;
+    const a = parsed as { p?: unknown; v?: unknown; d?: unknown; port?: unknown };
+    if (!me || a.p !== "pv-lan" || a.v !== LAN_PROTO || typeof a.d !== "string" || !Number.isInteger(a.port)) return;
     const mine = devOf(me);
     if (a.d === mine || this.byDev.has(a.d) || this.dialing.has(a.d) || !(mine < a.d)) return;
-    this.dialing.add(a.d);
-    this.connect(host, a.port).finally(() => this.dialing.delete(a.d));
+    const d = a.d as string, port = a.port as number;
+    this.dialing.add(d);
+    this.connect(host, port).finally(() => this.dialing.delete(d));
   }
 
   /** Connects to a computer by address (discovery and tests): resolves with the peer once both sides have proved themselves. */
@@ -576,7 +594,7 @@ export class LanNode {
   // file goes to <path>.part with <path>.part.json naming which file it is, and only a part of the same file is resumed;
   // the part becomes <path> by rename once its size and SHA-256 match. Every file system error is an answer, not a crash.
   private incoming = new Map<string, Incoming>();
-  private fileWaits = new Map<string, (m: any) => void>();
+  private fileWaits = new Map<string, (m: FileWaitMsg | null) => void>();
   private nextFileId = 1;
   private fileMsg(c: Conn, m: Msg): boolean {
     const dev = c.peer!.dev;
@@ -670,7 +688,7 @@ export class LanNode {
     );
     r.writes.add(p); void p.finally(() => r.writes.delete(p));
   }
-  private waitFile(key: string, ms: number): Promise<any> {
+  private waitFile(key: string, ms: number): Promise<FileWaitMsg | null> {
     return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
   }
   /**
@@ -681,7 +699,7 @@ export class LanNode {
   async sendFile(dev: string, src: string, o: { name?: string; mime?: string; chunk?: number; window?: number; timeoutMs?: number } = {}): Promise<FileResult> {
     const t0 = Date.now(), c = this.byDev.get(dev), timeout = o.timeoutMs ?? 30_000;
     const done = (ok: boolean, code?: string, bytes = 0, resumedFrom = 0): FileResult => ({ ok, ...(code ? { code } : {}), bytes, resumedFrom, ms: Date.now() - t0 });
-    if (!c || !c.open) return done(false, "gone");
+    if (!c?.open) return done(false, "gone");
     if (!c.proto.includes("file1")) return done(false, "unsupported");
     const chunk = Math.min(MAX_FILE_CHUNK, Math.max(16 * 1024, o.chunk ?? MAX_FILE_CHUNK));
     let fh: FileHandle;
@@ -752,7 +770,7 @@ export class LanNode {
       this.serving.set(k, ac);
       let n = 0;
       const page = (rec: unknown) => { if (!ac.signal.aborted) { n++; c.send({ t: "page", id: t.id, rec }); } };
-      const fail = (e: any) => c.send({ t: "end", id: t.id, n, code: /busy/.test(String(e?.detail ?? e?.message ?? "")) ? "busy" : "failed" });
+      const fail = (e: unknown) => c.send({ t: "end", id: t.id, n, code: /busy/.test(String((e as { detail?: unknown; message?: unknown } | null)?.detail ?? (e as { message?: unknown } | null)?.message ?? "")) ? "busy" : "failed" });
       let run: Promise<void>;
       try { run = Promise.resolve(this.o.onTask(peer, t, page, ac.signal)); } catch (e) { run = Promise.reject(e); }
       run.then(() => c.send({ t: "end", id: t.id, n }), fail).finally(() => { if (this.serving.get(k) === ac) this.serving.delete(k); });
@@ -771,7 +789,7 @@ export class LanNode {
   /** Sends a task to a connected helper; `onPage` gets each page as it comes; resolves when the helper ends it or goes. */
   runTask(dev: string, task: LanTask, onPage: (rec: unknown) => void): Promise<TaskEnd> {
     const c = this.byDev.get(dev);
-    if (!c || !c.open) return Promise.resolve({ n: 0, code: "gone" });
+    if (!c?.open) return Promise.resolve({ n: 0, code: "gone" });
     // 3.1.1: one task per id and peer at a time; a second with the same id is answered at once, never overwrites the first
     const k = dev + "|" + task.id;
     if (this.running.has(k)) return Promise.resolve({ n: 0, code: "duplicate" });
@@ -784,11 +802,11 @@ export class LanNode {
   /** 0.4.19: stops waiting for a task (the helper is told to cancel it); its runTask resolves now as `stalled`. */
   abandon(dev: string, id: string) { const k = dev + "|" + id, r = this.running.get(k); if (!r) return; this.running.delete(k); this.cancel(dev, id); r.resolve({ n: r.n, code: "stalled" }); }
   /** Stage 3: sends a crawl's copy, or a batch of pages kept for it, to a connected computer. */
-  sendUnkeep(dev: string, crawlId: number): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "unkeep", crawlId }); return true; }
-  sendKeep(dev: string, copy: CrawlCopy): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "keep", copy }); return true; }
+  sendUnkeep(dev: string, crawlId: number): boolean { const c = this.byDev.get(dev); if (!c?.open) return false; c.send({ t: "unkeep", crawlId }); return true; }
+  sendKeep(dev: string, copy: CrawlCopy): boolean { const c = this.byDev.get(dev); if (!c?.open) return false; c.send({ t: "keep", copy }); return true; }
   /** 0.4.21: a compressed block as it is kept, to a peer that decodes it (see codecFor); false when it cannot be sent. */
   sendBlock(dev: string, crawlId: number, batch: number, b: Block): boolean {
-    const c = this.byDev.get(dev); if (!c || !c.open) return false;
+    const c = this.byDev.get(dev); if (!c?.open) return false;
     if (c.proto.includes("bin1")) c.sendBin(crawlId, batch, b); else c.send({ t: "pagesZ", crawlId, batch, codec: b.codec, z: b.payload.toString("base64") });
     return true;
   }
@@ -802,7 +820,7 @@ export class LanNode {
     const out = new Array<boolean>(blocks.length).fill(false), win = Math.max(1, o.window ?? 32);
     let next = 0;
     const one = async (i: number): Promise<void> => {
-      const c = this.byDev.get(dev); if (!c || !c.open) return;
+      const c = this.byDev.get(dev); if (!c?.open) return;
       const batch = first + i, k = dev + "|" + crawlId + "#" + batch, b = blocks[i];
       const ok = await new Promise<boolean>((res) => {
         const t = setTimeout(() => { this.acks.delete(k); res(false); }, o.timeoutMs ?? 30_000);
@@ -823,7 +841,7 @@ export class LanNode {
   /** The protocol additions a connected peer shares with this one (PROTO_CAPS). */
   protoOf(dev: string): string[] { return this.byDev.get(dev)?.proto ?? []; }
   capsOf(dev: string): string[] { return this.byDev.get(dev)?.caps ?? []; }
-  sendPages(dev: string, crawlId: number, batch: number, recs: unknown[]): boolean { const c = this.byDev.get(dev); if (!c || !c.open) return false; c.send({ t: "pages", crawlId, batch, recs }); return true; }
+  sendPages(dev: string, crawlId: number, batch: number, recs: unknown[]): boolean { const c = this.byDev.get(dev); if (!c?.open) return false; c.send({ t: "pages", crawlId, batch, recs }); return true; }
 
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);

@@ -6,7 +6,7 @@
 // Addresses: Hyperswarm knows a peer's address to reach it; this module never reads it, logs it or passes it on.
 import { createRequire } from "node:module";
 import { sha256 } from "@noble/hashes/sha2.js";
-import type { LanNode } from "./lan.js";
+import { PvlinkError, type LanNode, type Wire } from "./lan.js";
 import { utf8 } from "./util.js";
 
 /**
@@ -25,8 +25,9 @@ export interface SwarmOptions {
 }
 
 export class SwarmLink {
-  private topic(): Uint8Array { if (!this.o.topic || this.o.topic.length !== 32) throw new Error("SwarmLink: a 32-byte topic is required (swarmTopic(name))"); return this.o.topic; }
-  private swarm: any = null;
+  private topic(): Uint8Array { if (this.o.topic?.length !== 32) throw new PvlinkError("no_topic", "SwarmLink: a 32-byte topic is required (swarmTopic(name))"); return this.o.topic; }
+  /** Hyperswarm, loaded at start (an optional dependency): only the calls this class makes. */
+  private swarm: { on(ev: "connection", f: (conn: Wire & { on(ev: "error", f: () => void): unknown }) => void): unknown; join(topic: Buffer, o: { server: boolean; client: boolean }): { flushed(): Promise<void> }; destroy(): Promise<void> } | null = null;
   /** Peers met through the DHT so far (connections, not computers: one computer may come twice). */
   met = 0;
   error = "";
@@ -37,13 +38,13 @@ export class SwarmLink {
     const req = createRequire(this.o.modulesFrom ?? import.meta.url);
     const Hyperswarm = req("hyperswarm");
     this.swarm = new Hyperswarm({ maxPeers: this.o.maxPeers ?? 24, ...(this.o.bootstrap ? { bootstrap: this.o.bootstrap } : {}) });
-    this.swarm.on("connection", (conn: any) => {
+    this.swarm!.on("connection", (conn) => {
       // a reset or a closed peer must never become an uncaught error (it did in the first test: a dialog in the app)
       conn.on("error", () => {});
       this.met++;
       this.node.adopt(conn);
     });
-    const d = this.swarm.join(Buffer.from(this.topic()), { server: true, client: true });
+    const d = this.swarm!.join(Buffer.from(this.topic()), { server: true, client: true });
     await d.flushed();
   }
 
