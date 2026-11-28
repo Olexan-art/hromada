@@ -8,8 +8,6 @@ export const isId = (v: unknown) => typeof v === "number" && Number.isSafeIntege
 export const isU32 = (v: unknown) => isId(v) && (v as number) <= 0xffffffff;
 export const isStr = (v: unknown, max: number) => typeof v === "string" && v.length <= max;
 export const optStr = (v: unknown, max: number) => v === undefined || isStr(v, max);
-export const isUrlItem = (v: unknown) => isObj(v) && isStr(v.url, 8192) && isId(v.depth);
-export const MAX_LIST = 1_000_000;
 export type Check = (m: Record<string, unknown>) => boolean;
 
 /** 3.6: the core's own message types (the connection and files); layers and applications add theirs with `register`/`handle`. */

@@ -13,7 +13,7 @@ attacker is expected.
 | Someone pretending to be a member | Yes | A peer must hold a credential your issuer signed **and** the private key it names (the Noise static key is checked against it) |
 | A leaked invite | Partly | Valid until used or expired (10 minutes by default). Whoever uses it first becomes a member for a year: revoke it (`hromada revoke`). Its guest identity can do nothing but enrol |
 | A member that turns hostile | Partly | Every message is checked at the edge; limits on frames, message rate, files, streams; app callbacks that throw are caught. A member can still call what other members serve: check `member` in your handlers |
-| A stolen device | Partly | The founder revokes it (all of its identities); members drop it when they meet the founder. Members that never meet the founder keep accepting it until its credential expires |
+| A stolen device | Partly | The founder revokes it (all of its identities) and it is disconnected at once; the founder-signed revocation list travels member to member. A member that meets nobody who heard of it keeps accepting the device until its credential expires |
 | Learning who is in a mesh | Partly | Passive observers: `privateHello` keeps credentials out of the clear. **Active probes: a listening node reveals its credential to anyone who connects** (a Noise XX property) |
 | Hiding IP addresses | **No** | A peer connected directly (LAN or TCP) sees your IP. Everyone on a DHT topic sees the others' IPs. A relay sees both sides' IPs and the timing. hromada itself never logs, reports or passes on an address |
 | Malware on the same computer | **No** | Keys are in `~/.hromada/mesh.json` (0600 in a 0700 folder on Linux/macOS; the profile's ACL on Windows). No OS keychain |

@@ -180,10 +180,12 @@ export class PeerNode {
       safely(() => this.o.onPeers?.(this.peers()), undefined);
     };
     c.onMsg = (x, m) => this.msg(x, m);
-    c.onBlock = (x, tag, seq, b) => this.blockFrame(x, tag, seq, b);
-    c.onFileChunk = (x, id, i, data) => this.files.chunk(x, id, i, data);
+    // 5.0: a restricted peer's binary frames (blocks, file chunks, shared-file chunks, stream data) are dropped as its
+    // JSON messages are - a layer's blockFrame would otherwise take them
+    c.onBlock = (x, tag, seq, b) => { if (!this.restricted(x)) this.blockFrame(x, tag, seq, b); };
+    c.onFileChunk = (x, id, i, data) => { if (!this.restricted(x)) this.files.chunk(x, id, i, data); };
     c.onBinary = (x, type, pt) => {
-      if (pt.length < 6) return;
+      if (pt.length < 6 || this.restricted(x)) return;
       const id = new DataView(pt.buffer, pt.byteOffset, 6).getUint32(2);
       if (type === 3 && x.proto.includes("mf1")) this.swarm.data(x, id, pt.subarray(6));
       else if (type === 4 && x.proto.includes("st1")) this.streams.data(x, id, pt.subarray(6));
@@ -213,10 +215,24 @@ export class PeerNode {
   /** The connection to a device, when one is open. */
   protected connOf(dev: string): Conn | undefined { const c = this.byDev.get(dev); return c?.open ? c : undefined; }
 
+  /** 5.0: the methods a restricted peer may call, or null for a peer without restriction (a restrict that throws restricts to none). */
+  private only(c: Conn): readonly string[] | null { return this.o.restrict && c.peer ? safely(() => this.o.restrict!(c.peer!), [] as readonly string[]) : null; }
+  private restricted(c: Conn): boolean { return this.only(c) !== null; }
+
+  /**
+   * 5.0: ends every connection to a device now, with `code` (for instance after the application revoked it, instead of
+   * waiting for the next heartbeat's isRevoked check, up to 15 s).
+   */
+  disconnect(dev: string, code: LanCode = "revoked"): number {
+    let n = 0;
+    for (const c of [...this.conns]) if (c.peer?.dev === dev) { c.end(code); n++; }
+    return n;
+  }
+
   private msg(c: Conn, m: Msg) {
     // the shape of every message was checked in Conn; here a callback that throws is caught
     // 5.0: a restricted peer (an invite's guest) may call the methods it is given and nothing else
-    const only = this.o.restrict ? safely(() => this.o.restrict!(c.peer!), [] as readonly string[]) : null;
+    const only = this.only(c);
     if (only) {
       const x = m as unknown as { t: string; id?: unknown; m?: string; f?: { id?: unknown } };
       if (x.t === "rpc" && only.includes(x.m!)) { void this.answer(c, m as unknown as { id: number; m: string; b?: unknown }); return; }

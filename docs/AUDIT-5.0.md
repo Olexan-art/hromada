@@ -1,12 +1,14 @@
 # Security review before 5.0 (hromada 5.0.0, recpack 1.10.0)
 
 An internal review, not an independent audit. It was done before the first public release so that the owner's own audit
-round starts from a known list. Every finding below has a test, unless the table says otherwise. For A1, A3, A4 and A5 the
-fix was reverted and the test seen to fail (for A4 the run hung on the leaked server process); the other tests were
-written against the fixed code only.
+round starts from a known list. Every finding below has a test, unless the table says otherwise. For A1, A3, A4, A5, N1, N3, N4
+and the signed revocation list the fix was reverted and the test seen to fail (for A4 the run hung on the leaked server
+process); the other tests were written against the fixed code only.
 
 - Code reviewed: hromada `hromada-5` at c937cc2 (the 5.0 rename) and recpack 1.9.0 (56472bc).
-- Fixes: hromada `test/audit5.test.ts` (A1-A10), `test/compat.test.ts`; recpack `test/audit110.test.ts`.
+- Fixes: hromada `test/audit5.test.ts` (A1-A10), `test/review2.test.ts` (N1-N4, the signed revocation list),
+  `test/compat.test.ts`; recpack `test/audit110.test.ts`.
+- A second, independent read of the first round's fixes found N1-N4 below (two of them ways around A2 and A7).
 - Method: reading every line of `noise.ts`, `conn.ts`, `cred.ts`, `node.ts`, `mesh.ts`, `mcp.ts`, `cli.ts`, `relay.ts`,
   `stream.ts` and the recpack archive and table readers; then an attack test for each suspicion.
 
@@ -29,7 +31,12 @@ written against the fixed code only.
 | A13 | Low | core | rpc answered every error thrown by a handler as `failed`, so refusals (`refused`) looked like crashes. | Fixed: a `HromadaError`'s code goes back as it is; anything else is still `failed` with no message. | A9 |
 | A14 | Info | core | With a private beacon, members were dialled again at every announcement (every 3 s) and each dial ended as a duplicate. | Fixed: a peer connected directly is not dialled again; one connected through a relay or the DHT is (relay -> direct upgrade, `lk1`). | relay -> direct |
 | A15 | Info | core | `near` was true for every TCP connection, a founder reached at its public address included. | Fixed: only private, link-local and loopback addresses. The address itself is still never kept. | near |
-| R1 | Medium | recpack | `extractFile` wrote whatever size the manifest declared: a few KB of archive can expand to any size on disk (32 MB of zeros archive to under 64 KB; each chunk up to 64 MB). | Fixed opt-in: `extractFile(..., { maxBytes })`, `extractFileAsync` too, refused before anything is written. The default stays unlimited (local files); pass it for archives from others. | audit110 |
+| N1 | High | mesh | **Around A2 and A7.** The extra identities a joiner sends (`more`) were checked only against members' main keys: a leaked invite could list another member's slot or one of the founder's own, and revoking the holder then revoked those too (the founder's slots included). | Fixed: one set of every key the mesh knows (members, their slots, revoked, the founder's own) for the main key and `more`; `revoke` never revokes the founder's own identities. | N1 |
+| N2 | Medium | core | **Around A1.** `restrict` gated JSON messages only: a restricted peer's binary frames (blocks, file chunks, shared-file chunks, stream data) still reached a layer's `blockFrame` and the services. | Fixed: dropped as the messages are. | N2 |
+| N3 | Medium | mesh | `revoke(name)` looked names up in `members()`, the names members **advertise** about themselves: a member calling itself `laptop` could take the real laptop's place. And a revoked device stayed connected until the next heartbeat (up to 15 s), its streams and MCP sessions running. | Fixed: names come from credentials only (the founder's `known` list, connected peers' credentials); a name two devices carry is refused (`ambiguous`); revoked devices are disconnected at once (`PeerNode.disconnect`). | N3 |
+| N4 | Medium | core | A connection that ended ended **every** stream and shared-file wait of that peer, not only its own: a duplicate that lost the tie (both dialled, or a relay connection beside a direct one) cut the streams of the connection that stayed. | Fixed: streams and waits belong to their connection. | N4 |
+| N5 | Low | mesh | An invite address that is not IPv4:port (a host name, IPv6) was silently left out of the invite. | Fixed: an error (`bad_addr`). | review2 |
+| R1 | Medium | recpack | `extractFile` wrote whatever size the manifest declared: under 1 MB of archive can name 21 GB of zeros. | Fixed: refused before anything is written past `maxBytes`, **20 GiB by default** (`Infinity` lifts it). | audit110 |
 | R2 | Low | recpack | `archiveFile({ cdc })` took any average: tiny or fractional ones made degenerate chunk lists. | Fixed: 4 KB to 16 MB, an integer (`RangeError` otherwise). | audit110 |
 
 ## Checked and found sound (no change)
@@ -68,9 +75,10 @@ written against the fixed code only.
    connecting side chooses. Anyone who can reach a listening node can therefore learn its credential (device id, owner
    hash, name). This is a property of Noise XX; hiding it from active probes needs a pre-shared key (a future addition,
    for example XXpsk3 with the mesh's secret).
-2. **Revocation travels only from the founder.** A member that never meets the founder after a revocation keeps
-   accepting the revoked device until its credential expires (365 days by default). A founder-signed revocation list
-   passed between members would close this.
+2. **Revocation reaches a member through other members, not on its own.** Since the second review the founder signs
+   its revocation list (`{ v: 1, mesh, seq, revoked }` with the issuer key) and every member passes the newest one on
+   in its ads. A member that meets nobody who has heard of a revocation still accepts the revoked device until its
+   credential expires (365 days by default).
 3. **The mesh's secret cannot be rotated.** A revoked member still knows the DHT topic, the relay rooms' secret and the
    beacon key: it cannot connect to members that know about the revocation, but it can find them on the DHT and
    recognise their beacons.

@@ -114,7 +114,9 @@ A binary frame before the connection is open ends it. A binary type this version
 
 Every JSON message is an object with a string `t`. The core node (`PeerNode`) knows the types below; applications may
 layer their own message types with `handle` (unknown types are ignored by a peer without a handler). hromada/mesh uses
-`pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`. **3.1.1:** a known `t` whose fields do not fit its shape ends the
+`pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`. 5.0: `pvm-ad` may carry `rl: { b, s }`, a
+revocation list the founder signed with the issuer key (`b`: base64url canonical JSON `{ v: 1, mesh, seq, revoked }`,
+`s`: Ed25519 signature); members keep the one with the highest `seq` and pass it on. **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
 
 | t | Fields | Meaning |

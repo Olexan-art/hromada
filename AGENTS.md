@@ -67,7 +67,7 @@ or a stream: `const s = mesh.node.openStream(dev, "backup"); s.write(chunk)` (re
 Every thrown error is a `HromadaError` with a stable `code` and `hint` (what to do). Codes: `gone`, `timeout`,
 `aborted`, `unsupported`, `no_method`, `bad_request`, `failed`, `refused`, `no_peer`, `busy`, `bad_invite`, `expired`,
 `other_mesh`, `not_founder`, `not_main`, `no_mesh`, `no_port`, `no_slot`, `bad_ttl`, `bad_name`, `bad_type`, `taken`,
-`ended`, `bad_state`, `no_topic`. Connection refusals (`node.refused`, `stats().refused`): `bad_hello`, `bad_cred`,
+`ended`, `bad_state`, `no_topic`, `bad_addr`, `ambiguous`. Connection refusals (`node.refused`, `stats().refused`): `bad_hello`, `bad_cred`,
 `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`, `bad_frame`, `old_peer`,
 `too_many`, `rate`, `revoked`. `ERROR_HINTS[code]` has the advice for each.
 

@@ -34,6 +34,8 @@ const PREFIX = "hromada://";
 const OLD_PREFIX = "pvlink://";
 const ZERO_KEM = b64url(new Uint8Array(32));
 const MAX_KNOWN = 256;
+/** 5.0: the most revocations a signed list carries (the newest). */
+const MAX_REVOKED = 4096;
 /** Identities a device holds: the main one and seven more, for processes of one computer that are open at once. */
 export const MESH_SLOTS = 8;
 
@@ -94,6 +96,9 @@ interface MeshState {
   groups?: Record<string, string[]>;
   /** 5.0, founder: invites used, until they would have expired (another process that saved a stale copy cannot bring one back) */
   spent?: Array<{ dev: string; exp: number }>;
+  /** 5.0: the founder-signed revocation list (base64url body and signature) and its number, newest kept */
+  revSigned?: { b: string; s: string };
+  revSeq?: number;
 }
 
 const ownerOfMesh = (mesh: string) => createHash("sha256").update("pvm:" + mesh).digest("hex").slice(0, 32);
@@ -217,7 +222,11 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
   const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
   const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
   st.invites.push({ dev: g.dev, exp, ...(o.role ? { role: cleanName(o.role, "") } : {}) });
-  const addrs = [...(o.addrs ?? []), ...localAddrs().map((h) => `${h}:${port}`)].filter((a) => /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(a));
+  // 5.0: an address the invite cannot carry (a host name, IPv6, a port out of range) is an error, not silently left out
+  const ip4 = /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/;
+  const fits = (a: string) => ip4.test(a) && a.split(/[.:]/).slice(0, 4).every((x) => Number(x) <= 255) && Number(a.split(":")[1]) > 0 && Number(a.split(":")[1]) < 65536;
+  for (const a of o.addrs ?? []) if (!fits(a)) throw new HromadaError("bad_addr", `${a}: an invite carries IPv4 addresses as a.b.c.d:port (for a host name, use a relay)`);
+  const addrs = [...(o.addrs ?? []), ...localAddrs().map((h) => `${h}:${port}`)].filter(fits);
   const founder = ed25519.getPublicKey(fromB64url(st.devSeed));
   return { dev: g.dev, invite: encodeInvite({ issuer: fromB64url(st.issuers[0]!), founder, seed, csig: sig, exp, addrs, ...(o.relay ? { relay: o.relay } : {}) }) };
 }
@@ -346,6 +355,8 @@ export class Mesh {
     this.alive = true;
     await this.node.start();
     if (this.slot === 0 && this.st.port !== this.node.port) { this.st.port = this.node.port; this.persist(); }
+    // 5.0: a founder whose state comes from 4.3 signs the revocations it already has, so they travel member to member
+    if (this.slot === 0 && this.st.issuerSeed && this.st.revoked.length && !this.st.revSigned) { this.signRevocations(); this.persist(); }
     // a second process of this computer: the main one listens on the kept port
     if (this.slot !== 0 && this.st.port) void this.node.connect("127.0.0.1", this.st.port);
     // the founder at its addresses: one at a time, until one answers (they are often one computer's several addresses;
@@ -423,17 +434,18 @@ export class Mesh {
     if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
     // 5.0: a key the mesh knows already (a member, one of its identities, the founder's) is not enrolled again: a leaked invite
     // could otherwise rename that member and tie the holder's keys to it
-    const inGroup = Object.entries(this.st.groups ?? {}).some(([m, l]) => m === b.dev || l.includes(b.dev));
-    if (!isKey(b.dev) || this.st.revoked.includes(b.dev) || this.st.known[b.dev] !== undefined || inGroup || this.ownDevs().includes(b.dev)) throw new HromadaError("refused");
-    // 5.0: the other identities must be keys, not already known, and not the main one
-    const more = Array.isArray(b.more) ? [...new Set(b.more.filter(isKey))].filter((d) => d !== b.dev && this.st.known[d] === undefined && !this.st.revoked.includes(d)).slice(0, MESH_SLOTS - 1) : [];
+    // (the same set for the main key and the other identities: a slot of another member or of the founder in `more` would
+    // have been grouped with the holder's key, and revoking the holder would have revoked them)
+    const taken = this.knownKeys();
+    if (!isKey(b.dev) || taken.has(b.dev)) throw new HromadaError("refused");
+    const more = Array.isArray(b.more) ? [...new Set(b.more.filter(isKey))].filter((d) => d !== b.dev && !taken.has(d)).slice(0, MESH_SLOTS - 1) : [];
     this.used.add(inv.dev); // used: the guest identity is refused from now on
     this.st.spent = mergeSpent(this.st.spent, [{ dev: inv.dev, exp: inv.exp }]);
     this.st.invites = this.st.invites.filter((i) => i !== inv);
     // 5.0: names are unique in the mesh as the founder knows it (a second "laptop" is "laptop-2"): `allow` lists may name members
-    const taken = new Set(Object.entries(this.st.known).filter(([d]) => d !== b.dev).map(([, n]) => n).concat(this.st.name));
+    const names = new Set(Object.entries(this.st.known).filter(([d]) => d !== b.dev).map(([, n]) => n).concat(this.st.name));
     const base = memberName(b.name, "device");
-    let name = base; for (let k = 2; taken.has(name); k++) name = `${base.slice(0, 60)}-${k}`;
+    let name = base; for (let k = 2; names.has(name); k++) name = `${base.slice(0, 60)}-${k}`;
     this.st.known[b.dev] = name;
     this.st.groups = { ...this.st.groups, [b.dev]: more };
     this.persist();
@@ -451,15 +463,78 @@ export class Mesh {
    */
   async revoke(target: string): Promise<void> {
     if (!this.st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can revoke");
-    const dev = this.st.known[target] !== undefined || this.st.groups?.[target] ? target
-      : this.members().find((m) => m.name === target)?.dev ?? Object.entries(this.st.known).find(([, n]) => n === target)?.[0] ?? target;
+    const dev = this.resolve(target);
     if (this.ownDevs().includes(dev)) throw new HromadaError("refused", "the founder cannot revoke its own identities");
     if (this.slot !== 0) { await this.node.call(devOf(this.st), "pvm-revoke", { dev }, { timeoutMs: 10_000 }); return; }
     const main = this.st.groups?.[dev] ? dev : Object.entries(this.st.groups ?? {}).find(([, l]) => l.includes(dev))?.[0];
-    const all = [...new Set([dev, ...(main ? [main, ...(this.st.groups?.[main] ?? [])] : [])])];
-    for (const d of all) { if (!this.st.revoked.includes(d)) this.st.revoked.push(d); delete this.st.known[d]; }
+    const own = new Set(this.ownDevs());
+    const all = [...new Set([dev, ...(main ? [main, ...(this.st.groups?.[main] ?? [])] : [])])].filter((d) => !own.has(d));
+    this.applyRevoked(all);
+    this.signRevocations();
     this.persist();
     this.broadcastAd();
+  }
+
+  /**
+   * 5.0: a revoke target as a device id: a device id the mesh knows, or a name - the name in a credential (what the founder
+   * assigned, kept in `known`, or a connected peer's credential), never the name a member advertises about itself, which
+   * any member can set to another's. A name two different devices carry is refused as ambiguous.
+   */
+  private resolve(target: string): string {
+    if (this.knownKeys().has(target) || this.node.peers().some((p) => p.dev === target)) return target;
+    const groupOf = (d: string) => (this.st.groups?.[d] ? d : Object.entries(this.st.groups ?? {}).find(([, l]) => l.includes(d))?.[0] ?? d);
+    const hits = new Set([
+      ...Object.entries(this.st.known).filter(([, n]) => n === target).map(([d]) => groupOf(d)),
+      ...this.node.peers().filter((p) => p.name === target && p.name !== INVITE_NAME).map((p) => groupOf(p.dev)),
+    ]);
+    if (hits.size > 1) throw new HromadaError("ambiguous", `${hits.size} devices are called ${target}: revoke by device id`);
+    const [only] = hits;
+    if (!only) throw new HromadaError("no_peer", `no member is called ${target}`);
+    return only;
+  }
+
+  /** 5.0: every key this mesh knows of: members met, their other identities, revoked ones, this device's own. */
+  private knownKeys(): Set<string> {
+    return new Set([...Object.keys(this.st.known), ...this.st.revoked, ...this.ownDevs(), ...Object.keys(this.st.groups ?? {}), ...Object.values(this.st.groups ?? {}).flat()]);
+  }
+
+  /** 5.0: devices revoked: kept, forgotten as members, and disconnected now (not at the next heartbeat, up to 15 s later). */
+  private applyRevoked(devs: readonly string[]): boolean {
+    let changed = false;
+    for (const d of devs) {
+      if (typeof d !== "string" || d === this.dev) continue;
+      if (!this.st.revoked.includes(d)) { this.st.revoked.push(d); changed = true; }
+      if (this.st.known[d] !== undefined) { delete this.st.known[d]; changed = true; }
+      this.node.disconnect(d, "revoked");
+    }
+    return changed;
+  }
+
+  /**
+   * 5.0: the founder signs its revocation list with the mesh's issuer key - `{ v: 1, mesh, seq, revoked }` - and every
+   * member passes the latest one on in its own ads, so a revocation reaches members that never meet the founder again.
+   * Members before 5.0 ignore the field (they still take the founder's plain list, `rv`).
+   */
+  private signRevocations() {
+    if (!this.st.issuerSeed) return;
+    const seq = (this.st.revSeq ?? 0) + 1;
+    const body = utf8(canonicalJson({ v: 1, mesh: this.st.mesh, seq, revoked: this.st.revoked.slice(-MAX_REVOKED) }));
+    this.st.revSeq = seq;
+    this.st.revSigned = { b: b64url(body), s: b64url(ed25519.sign(body, fromB64url(this.st.issuerSeed))) };
+  }
+
+  /** 5.0: a signed revocation list heard from any member: checked against the issuer, newer than the one kept, applied. */
+  private heardRevocations(rl: unknown): boolean {
+    if (!isObj(rl) || typeof rl.b !== "string" || typeof rl.s !== "string" || rl.b.length > 400_000) return false;
+    let body: Uint8Array, sig: Uint8Array;
+    try { body = fromB64url(rl.b); sig = fromB64url(rl.s); } catch { return false; }
+    if (!this.st.issuers.some((k) => { try { return ed25519.verify(sig, body, fromB64url(k)); } catch { return false; } })) return false;
+    let x: unknown; try { x = JSON.parse(new TextDecoder().decode(body)); } catch { return false; }
+    if (!isObj(x) || x.v !== 1 || x.mesh !== this.st.mesh || !Number.isSafeInteger(x.seq) || !Array.isArray(x.revoked)) return false;
+    if ((x.seq as number) <= (this.st.revSeq ?? 0)) return false;
+    this.st.revSeq = x.seq as number; this.st.revSigned = { b: rl.b, s: rl.s };
+    this.applyRevoked((x.revoked as unknown[]).filter((d): d is string => typeof d === "string" && d.length < 64));
+    return true;
   }
 
   /** 5.0: the round trip to a connected member in milliseconds, or null when it does not answer within 3 s. */
@@ -490,7 +565,7 @@ export class Mesh {
   }
 
   private adBody(ask = false) {
-    return { ...(ask ? { q: 1 } : {}), n: this.st.name, c: this.st.caps, k: Object.keys(this.st.known).slice(0, MAX_KNOWN), ...(this.st.role ? { r: this.st.role } : {}), ...(this.isFounder ? { rv: this.st.revoked } : {}) };
+    return { ...(ask ? { q: 1 } : {}), n: this.st.name, c: this.st.caps, k: Object.keys(this.st.known).slice(0, MAX_KNOWN), ...(this.st.role ? { r: this.st.role } : {}), ...(this.isFounder ? { rv: this.st.revoked } : {}), ...(this.st.revSigned ? { rl: this.st.revSigned } : {}) };
   }
   private broadcastAd() { for (const p of this.node.peers()) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-ad", this.adBody()); }
 
@@ -503,7 +578,9 @@ export class Mesh {
     if (this.st.known[p.dev] === undefined) { this.st.known[p.dev] = p.name; changed = true; }
     for (const d of m.k as unknown[]) if (typeof d === "string" && d.length < 64 && d !== this.dev && this.st.known[d] === undefined && Object.keys(this.st.known).length < MAX_KNOWN && !this.st.revoked.includes(d)) { this.st.known[d] = ""; changed = true; }
     // revocations count only from the founder
-    if (p.dev === this.st.founder && Array.isArray(m.rv)) for (const d of m.rv) if (typeof d === "string" && !this.st.revoked.includes(d)) { this.st.revoked.push(d); delete this.st.known[d]; changed = true; }
+    if (p.dev === this.st.founder && Array.isArray(m.rv) && this.applyRevoked(m.rv.filter((d): d is string => typeof d === "string" && d.length < 64))) changed = true;
+    // 5.0: the founder-signed list, from any member (it travels member to member)
+    if (m.rl !== undefined && this.heardRevocations(m.rl)) changed = true;
     if (changed) { this.persist(); this.broadcastAd(); }
     this.lobbyAll();
     this.o.onMembers?.(this.members());

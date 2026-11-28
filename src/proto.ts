@@ -189,6 +189,8 @@ export const ERROR_HINTS: Readonly<Record<string, string>> = {
   no_port: "Open the mesh once first (`hromada init`), so its port is known for the invite.",
   no_slot: "This device has no identity with that number. Use 0, or slot: \"auto\".",
   bad_ttl: "A ttl is a number with ms, s, m, h or d, for example \"10m\".",
+  bad_addr: "An invite address is IPv4 a.b.c.d:port. For a host name or IPv6, run a relay (hromada/relay) and pass --relay.",
+  ambiguous: "Two devices carry that name. Use the device id (hromada members and top show it).",
   bad_name: "Names are letters, digits, dot, dash and underscore (40 at most).",
   bad_type: "Message types, methods and stream kinds are lower case letters, digits and dashes (2-41).",
   taken: "That name is already in use here. Pick another.",

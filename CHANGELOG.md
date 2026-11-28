@@ -33,6 +33,15 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   - the private beacon is keyed by the mesh's secret (new core option `beaconKey`), not by the issuer's public key that
     every invite carries;
   - an rpc handler's `HromadaError` code goes back to the caller (`refused`), anything else is still `failed`.
+- **Second review** (`test/review2.test.ts`): the extra identities of an enrolment are checked against every key the
+  mesh knows (a leaked invite could group another member's or the founder's slots with its own, and revoking it revoked
+  them); a restricted peer's binary frames are dropped too; `revoke(name)` uses credential names only, refuses an
+  ambiguous one, and disconnects at once (`PeerNode.disconnect`); a connection that ends ends only its own streams and
+  shared-file waits (a losing duplicate cut the kept connection's streams); an invite address that is not IPv4:port is
+  an error (`bad_addr`); `isUrlItem` and `MAX_LIST` (left from the crawl layer) are gone.
+- **Signed revocation list**: the founder signs `{ v: 1, mesh, seq, revoked }` with the issuer key; members check it and
+  pass the newest one on in `pvm-ad` (field `rl`, ignored by older members), so a revocation reaches members that do not
+  meet the founder.
 - **Relay -> direct**: connections carry their link type (`direct`, `dht`, `relay`, `other`); with the new addition `lk1`
   a direct connection takes a relayed one's place on both sides. A peer connected directly is no longer dialled again at
   every LAN announcement (it was, every 3 s, with a private beacon). `near` is true only for private addresses.

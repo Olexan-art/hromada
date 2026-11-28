@@ -102,13 +102,19 @@ export class SwarmFiles {
   private ask(c: Conn, f: string, i: number, timeoutMs: number): Promise<Uint8Array | null> {
     const id = this.nextId++ >>> 0, k = c.peer!.dev + "|" + id;
     return new Promise((res) => {
-      const t = setTimeout(() => { this.waits.delete(k); res(null); }, timeoutMs);
-      this.waits.set(k, (d) => { clearTimeout(t); res(d); });
+      const t = setTimeout(() => { this.waits.delete(k); this.waitOn.delete(k); res(null); }, timeoutMs);
+      this.waits.set(k, (d) => { clearTimeout(t); this.waitOn.delete(k); res(d); });
+      this.waitOn.set(k, c);
       c.send({ t: "cget", id, f, i } as unknown as Msg);
     });
   }
-  /** Every wait on a peer that went is answered now. */
-  connEnded(c: Conn) { if (!c.peer) return; const pre = c.peer.dev + "|"; for (const [k, w] of this.waits) if (k.startsWith(pre)) { this.waits.delete(k); w(null); } }
+  /** 5.0: which connection each wait went out on. */
+  private waitOn = new Map<string, Conn>();
+  /**
+   * Every wait sent over a connection that ended is answered now. 5.0: only those of that connection - when a direct
+   * connection replaced a relayed one, the waits already sent over the new one were answered "none" too.
+   */
+  connEnded(c: Conn) { for (const [k, w] of this.waits) if (this.waitOn.get(k) === c) { this.waits.delete(k); w(null); } }
 
   /**
    * Fetches a file from several peers at once: each peer has `window` chunks in flight (8); a chunk that does not match

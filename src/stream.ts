@@ -16,6 +16,8 @@ export class PvStream extends EventEmitter {
   private heldBytes = 0;
   private endHeld = false;
   static MAX_HELD = 16 * 1024 * 1024;
+  /** 5.0: the connection this stream runs on (a stream never moves to another connection to the same peer). */
+  get conn(): Conn { return this.c; }
   constructor(private c: Conn, readonly id: number, readonly kind: string, private closeOut: () => void) {
     super();
     this.on("newListener", (ev) => { if (ev === "data" && (this.held.length || this.endHeld)) queueMicrotask(() => this.flush()); });
@@ -92,11 +94,13 @@ export class Streams {
   count(dev: string): number { let n = 0; for (const k of this.open_.keys()) if (k.startsWith(dev + "|")) n++; return n; }
   data(c: Conn, id: number, d: Uint8Array) {
     const s = this.open_.get(this.key(c.peer!.dev, id));
-    if (s && !s.ended) s.push(Buffer.from(d));
+    if (s && !s.ended && s.conn === c) s.push(Buffer.from(d)); // 5.0: only over the connection the stream runs on
   }
+  /**
+   * The streams of a connection that ended end too. 5.0: only that connection's - when a direct connection replaced a
+   * relayed one, streams already opened over the new one were ended with the old one.
+   */
   connEnded(c: Conn) {
-    if (!c.peer) return;
-    const pre = c.peer.dev + "|";
-    for (const [k, s] of this.open_) if (k.startsWith(pre)) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.finish(); } }
+    for (const [k, s] of this.open_) if (s.conn === c) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.finish(); } }
   }
 }
