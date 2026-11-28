@@ -48,8 +48,12 @@ export async function runTop(mesh: Mesh, o: { input?: Readable & { isTTY?: boole
   const head = { mesh: mesh.id, me: mesh.name, founder: mesh.isFounder };
   const measure = () => { for (const m of mesh.members()) void mesh.rtt(m.dev).then((ms) => rtts.set(m.dev, ms)); };
   if (!input.isTTY || !input.setRawMode) {
-    measure(); sampleTop(mesh, prev, rtts);
-    await new Promise((r) => setTimeout(r, o.onceAfterMs ?? 3000));
+    // 5.0: the round trips are measured once members had time to connect (measured at the start, there were none yet)
+    const wait = o.onceAfterMs ?? 3000;
+    sampleTop(mesh, prev, rtts);
+    await new Promise((r) => setTimeout(r, wait * 0.6));
+    measure();
+    await new Promise((r) => setTimeout(r, wait * 0.4));
     output.write(renderTop(head, sampleTop(mesh, prev, rtts)) + "\n");
     return;
   }

@@ -129,6 +129,8 @@ export interface BridgeOptions {
   waitMs?: number;
   stdin?: Readable;
   stdout?: Writable;
+  /** 5.0: after the client's input ends, how long the server may stay quiet before the session closes (1.5 s). */
+  drainMs?: number;
 }
 
 /**
@@ -148,10 +150,13 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   const s = mesh.node.openStream(m.dev, MCP_KIND);
   s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
   return new Promise((resolve) => {
-    let closed = false;
-    s.on("data", (d: Buffer) => output.write(d));
-    s.on("end", () => { input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
-    input.on("end", () => { closed = true; if (!s.ended) s.end(); });
+    let closed = false, quiet: ReturnType<typeof setTimeout> | null = null;
+    // 5.0: when the client's input ends, the answers still on their way are let in: the stream closes once the server
+    // has been quiet for `drainMs` (1.5 s). Before, it closed at once and a piped one-shot request got no answer.
+    const closeWhenQuiet = () => { if (quiet) clearTimeout(quiet); quiet = setTimeout(() => { if (!s.ended) s.end(); }, o.drainMs ?? 1500); };
+    s.on("data", (d: Buffer) => { output.write(d); if (closed) closeWhenQuiet(); });
+    s.on("end", () => { if (quiet) clearTimeout(quiet); input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
+    input.on("end", () => { closed = true; closeWhenQuiet(); });
     into(input, s);
     input.resume();
   });

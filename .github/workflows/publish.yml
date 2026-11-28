@@ -54,7 +54,7 @@ jobs:
       - name: The version typed matches package.json, and the package is not private
         run: |
           node -e '
-            const p = require("./package.json");
+            const p = JSON.parse(require("node:fs").readFileSync("package.json", "utf8"));
             if (p.version !== process.argv[1]) { console.error(`package.json says ${p.version}, the run was for ${process.argv[1]}`); process.exit(1); }
             if (p.private) { console.error("package.json still says private: true"); process.exit(1); }
           ' "${{ inputs.version }}"

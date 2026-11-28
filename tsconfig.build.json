@@ -6,7 +6,10 @@
     "rootDir": "src",
     "declaration": true,
     "declarationMap": true,
-    "sourceMap": true
+    "sourceMap": true,
+    "newLine": "lf"
   },
-  "include": ["src"]
+  "include": [
+    "src"
+  ]
 }

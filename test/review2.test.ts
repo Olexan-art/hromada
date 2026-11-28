@@ -127,3 +127,24 @@ test("an invite address that is not IPv4:port is an error, not silently dropped"
   for (const a of ["myhost.example.com:41818", "[::1]:41818", "1.2.3.4:70000", "300.1.1.1:80"]) assert.throws(() => A.createInvite({ addrs: [a] }), /bad_addr|IPv4/, a);
   assert.ok(A.createInvite({ addrs: ["203.0.113.5:41818"] }).startsWith("hromada://"));
 });
+
+test("N4 in files: a file going over a relay when the direct connection takes over ends at once, not after its 30 s timeout", async (t) => {
+  const relay = await startRelay({ host: "127.0.0.1" }); t.after(() => relay.close());
+  const d = tmp(t), src = join(d, "big.bin");
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(src, Buffer.alloc(300 * 1024 * 1024, 1));
+  const a = testDevice("a"), b = testDevice("b");
+  const A = new PeerNode({ self: () => a, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  const B = new PeerNode({ self: () => b, issuers: [ISSUER_PUB], discoveryPort: 0, onFileOffer: () => join(d, "got.bin") });
+  t.after(async () => { await A.stop(); await B.stop(); });
+  await A.start(); await B.start();
+  const room = relayRoom(a.dev, b.dev);
+  await Promise.all([relayDial(A, "127.0.0.1", relay.port, room, 5000), relayDial(B, "127.0.0.1", relay.port, room, 5000)]);
+  assert.equal(A.links()[0]?.link, "relay");
+  const t0 = Date.now(), sending = A.sendFile(b.dev, src, { sha256: "0".repeat(64) });
+  await new Promise((r) => setTimeout(r, 150));
+  await A.connect("127.0.0.1", B.port); // the direct connection replaces the relayed one mid-transfer
+  const r = await sending;
+  assert.equal(r.ok, false);
+  assert.ok(Date.now() - t0 < 10_000, `ended after ${Date.now() - t0} ms`);
+});

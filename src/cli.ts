@@ -33,9 +33,16 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
   top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
   revoke  <name|device>                    founder: a member that may not come back (all its identities)
 
+  --version                                print the version
+
   every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P`;
 
 async function main() {
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    const { createRequire } = await import("node:module");
+    process.stdout.write((createRequire(import.meta.url)("../package.json") as { version: string }).version + "\n");
+    return;
+  }
   const dir = flag("dir") ?? join(os.homedir(), ".hromada");
   const relay = hostPort(flag("relay"));
   const base: MeshOptions = { dir, ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };

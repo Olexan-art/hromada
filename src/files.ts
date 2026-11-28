@@ -140,8 +140,14 @@ export class FileService {
   /** 4.0: a wait on a connection that has already ended is answered at once (it waited for its whole timeout). */
   private waitFile(key: string, ms: number, c?: Conn): Promise<FileWaitMsg | null> {
     if (c && !c.open) return Promise.resolve(null);
-    return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
+    return new Promise((res) => {
+      const t = setTimeout(() => { this.fileWaits.delete(key); this.waitOn.delete(key); res(null); }, ms);
+      this.fileWaits.set(key, (m) => { clearTimeout(t); this.waitOn.delete(key); res(m); });
+      if (c) this.waitOn.set(key, c);
+    });
   }
+  /** 5.0: which connection each wait belongs to (its answer can only come over that one). */
+  private waitOn = new Map<string, Conn>();
   /**
    * 3.1: a file of any kind to a peer that takes files (file1): offered first (the peer decides where it goes, or
    * refuses), then sent in chunks with `window` in flight, each acknowledged, resumed where an earlier try ended, and
@@ -191,6 +197,11 @@ export class FileService {
   /** A connection ended: its incoming files close (their parts stay for a resume); when the peer is gone, every wait on it is answered now. */
   connEnded(c: Conn, peerGone: boolean) {
     for (const [k, r] of this.incoming) if (r.conn === c) { this.incoming.delete(k); void this.park(r); }
-    if (peerGone && c.peer) { const pre = c.peer.dev + "|"; for (const [k, w] of this.fileWaits) if (k.startsWith(pre)) { this.fileWaits.delete(k); w(null); } }
+    // 5.0: the waits of that connection end now, the peer gone or not - when a direct connection replaced a relayed one
+    // mid-transfer, the sender waited out its whole timeout (30 s) for answers that could no longer come
+    for (const [k, w] of this.fileWaits) {
+      const on = this.waitOn.get(k);
+      if (on === c || (!on && peerGone && c.peer && k.startsWith(c.peer.dev + "|"))) { this.fileWaits.delete(k); this.waitOn.delete(k); w(null); }
+    }
   }
 }

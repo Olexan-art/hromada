@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.0.0 - unreleased
+## 5.0.0 - unreleased (the first public release)
 
 - The package is **hromada** (it was pvlink, never published): `npm i hromada`, the command `hromada` (`hromada init`,
   `invite`, `join`, `members`, `hromada mcp expose`, `hromada mcp bridge`), the folder `~/.hromada`. `HromadaError`;
@@ -39,6 +39,11 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   ambiguous one, and disconnects at once (`PeerNode.disconnect`); a connection that ends ends only its own streams and
   shared-file waits (a losing duplicate cut the kept connection's streams); an invite address that is not IPv4:port is
   an error (`bad_addr`); `isUrlItem` and `MAX_LIST` (left from the crawl layer) are gone.
+- Before the release: file transfers wait only on their own connection too (a relay -> direct upgrade mid-transfer
+  left the sender waiting its 30 s timeout); `hromada mcp bridge` lets the answers in after the client closes its input
+  (a piped one-shot request got none); `hromada top` without a terminal measures round trips once members are connected;
+  `hromada --version`; the build writes LF line endings (`newLine: lf`, `.gitattributes`), so the command's shebang works
+  on Linux and macOS whatever system built it; NOTICE names hromada.
 - **Signed revocation list**: the founder signs `{ v: 1, mesh, seq, revoked }` with the issuer key; members check it and
   pass the newest one on in `pvm-ad` (field `rl`, ignored by older members), so a revocation reaches members that do not
   meet the founder.
@@ -55,7 +60,12 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 - `test/compat.test.ts`: the core against 3.6.1, 3.9.0, 4.0.0 and 4.3.0 taken from git (handshake, app messages, rpc,
   streams).
 
-## 4.3.0 - 2026-11-28
+## Pre-public history
+
+Before the first public release the library lived inside the GLLmolfar app, and its versions were internal
+milestones of that work (most of them in one long stretch), so they carry no dates here.
+
+### 4.3.0
 
 - `pvlink/mesh`: a mesh in three lines - `createMesh` founds one (or opens the one kept in a folder), `createInvite` gives
   one short string (a one-time guest identity, 264 characters), `joinMesh(invite)` gets a credential for a key made on
@@ -72,7 +82,7 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   first); they are held, up to 16 MB, and "end" comes after them.
 - `listenPort`: the port to listen on (a busy one falls back to any). `relayDial(..., { signal })` gives up its wait.
 
-## 4.2.0 - 2026-11-28
+### 4.2.0
 
 - The receive queue keeps an index of its first unread chunk instead of `shift()`, which copied the whole queue for every
   frame taken; with many small TCP reads waiting (a slow reader behind a fast link) a frame cost O(queue). Same wire speed
@@ -81,7 +91,7 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   shared-file fetch arrive whole), and one that drops the connection during a call, a stream, a fetch and a file send -
   each ends within the same moment, and no call, wait or stream is left behind on either side.
 
-## 4.1.0 - 2026-11-28
+### 4.1.0
 
 - Discovery: announcements also go to every real IPv4 subnet's broadcast address (with a VPN, Docker or WSL up, the limited
   broadcast often leaves through a virtual adapter); `broadcastAddresses()`. `privateBeacon`: the announcement names a token
@@ -97,7 +107,7 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   shared files: at most 16 reads at once and one handle per file; `fetchFile` refuses a link and an existing file unless
   `overwrite`. `frameParts` keeps a socket's "behind" from any of its writes.
 
-## 4.0.0 - 2026-11-28
+### 4.0.0
 
 **Breaking (the API, not the wire):** `pvlink` exports the core - `PeerNode`, the relay, files, streams, call/serve,
 credentials, `swarmTopic`/`SwarmLink`. `LanNode` (GLLmolfar's crawl layer: tasks, pages, keep) moved to
@@ -115,7 +125,7 @@ still connects (tested against 2.0, 3.0, 3.1.0, 3.1.1, 3.4.0, 3.9.0).
 - A file wait on a connection that has already ended is answered at once (a race left it waiting 30 s); whoever waited
   for a socket to drain is released when the connection ends.
 
-## 3.9.0 - 2026-11-28
+### 3.9.0
 
 - `pvlink/relay`: `startRelay()` joins two clients that name the same room, byte for byte, for networks where holepunching
   fails; `relayRoom(devA, devB, secret?)` and `relayDial(node, host, port, room)`. The relay sees only ciphertext (with a
@@ -124,7 +134,7 @@ still connects (tested against 2.0, 3.0, 3.1.0, 3.1.1, 3.4.0, 3.9.0).
   peer's refusals come back as codes (`no_method`, `bad_request`, `failed`), and `timeout`, `aborted`, `gone`,
   `unsupported` (a peer before 3.9) without waiting.
 
-## 3.8.0 - 2026-11-28
+### 3.8.0
 
 From a second outside review:
 
@@ -141,13 +151,13 @@ From a second outside review:
 - `reconnect`: a peer this node dialled is dialled again when it goes (1 s doubling to 60 s), `forget(dev)`,
   `rememberedPeers()`.
 
-## 3.7.1 - 2026-11-28
+### 3.7.1
 
 - `aead2` is AES-256-GCM, not ChaCha20-Poly1305: Electron's BoringSSL has no ChaCha20-Poly1305 in `createCipheriv`
   (checked in GLLmolfar's own Electron 45: "Unknown cipher"), so 3.7.0 would have broken connections inside the app. A
   node says `aead2` only when the cipher works where it runs (`AEAD2`). 3.7.0 was never in a released app.
 
-## 3.7.0 - 2026-11-28
+### 3.7.0
 
 From an outside review, each finding with a test (`test/review.test.ts`):
 
@@ -162,12 +172,12 @@ From an outside review, each finding with a test (`test/review.test.ts`):
 - Announcements: the port checked (a bad one threw inside the UDP handler), at most 16 dials at once, 10 s each.
 - Old keys are zeroed after a rekey.
 
-## 3.6.1 - 2026-11-28
+### 3.6.1
 
 - `ph1`: a peer says it answers a private hello; `stats().noPrivateHello` counts open peers that do not (3.5 and older
   speak hs2 but cannot). `privateHello` is turned on when that count stays at 0.
 
-## 3.6.0 - 2026-11-28
+### 3.6.0
 
 - The crawl protocol is a layer: `PeerNode` (node.ts) is the core - discovery, connections, limits, files, application
   message types, statistics - and knows nothing of crawling; `LanNode` (crawl.ts) is `PeerNode` plus GLLmolfar's crawl
@@ -178,7 +188,7 @@ From an outside review, each finding with a test (`test/review.test.ts`):
 - `limits`: unproved connections capped (32 in all, 4 per address), messages from a proved peer rate-limited (2000 a
   second, bursts of 4000), the frame after the handshake configurable. New refusal codes `too_many`, `rate`.
 
-## 3.5.0 - 2026-11-28
+### 3.5.0
 
 - `hs2`: between current peers the session keys come from Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`, `src/noise.ts`,
   byte for byte against the cacophony test vector), with both hellos as the prologue (a hello altered by one byte breaks
@@ -187,7 +197,7 @@ From an outside review, each finding with a test (`test/review.test.ts`):
 - Still open: the hello is in the clear. A private hello (Noise first, the credential encrypted) comes once the telemetry
   shows no older peers.
 
-## 3.4.0 - 2026-11-28
+### 3.4.0
 
 - Layers: `lan.ts` (850 lines) split by responsibility - `proto` (constants, options, codes, timings), `checks` (every
   message checked at the edge), `cred` (credentials), `conn` (framing, handshake, encryption, rekey, work budget),
@@ -197,14 +207,14 @@ From an outside review, each finding with a test (`test/review.test.ts`):
   own types cannot be taken. GLLmolfar's crawl messages (task, pages, keep) still live in `lan.ts`; new ones use `handle`.
 - No change on the wire.
 
-## 3.3.0 - 2026-11-28
+### 3.3.0
 
 - `PvlinkError` with a stable `code`; the code types `FileCode` and `TaskCode`; no `any` left in the sources.
 - `test/compat.test.ts`: the real code of v2.0.0, v3.0.0, v3.1.0 and v3.1.1, taken from git, connects to this version both
   ways and exchanges pages (and files with 3.1.x). Add each released tag to the list.
 - Biome lint (`npm run lint`), clean.
 
-## 3.2.0 - 2026-11-28
+### 3.2.0
 
 - `timings` per node (`pingMs`, `silentMs`, `rekeyFrames`, `rekeyMs`); `lanTimings` and `rekeyTimings` are deprecated
   (they change the defaults of every node in the process).
@@ -216,21 +226,21 @@ From an outside review, each finding with a test (`test/review.test.ts`):
 - Apache-2.0, a lockfile, CI on Windows, Linux and macOS with Node 22 and 24; PROTOCOL.md, SECURITY.md.
 - No change on the wire.
 
-## 3.1.1 - 2026-11-28
+### 3.1.1
 
 - Every message checked at the edge; no downgrade of the hello's additions; `requireProto`.
 - Files to `.part` and renamed when they check out; resumed only from their own part; existing files and links refused;
   limits; asynchronous file work; an 8 ms crypto budget per turn of the event loop.
 - Task ids per peer; waits answered at once when a peer goes.
 
-## 3.1.0 - 2026-11-28
+### 3.1.0
 
 - Files of any kind (`file1`): offer, window, resume, SHA-256.
 
-## 3.0.0 - 2026-11-28
+### 3.0.0
 
 - `kdf2`, `bin1`, `rk1`; a 16 KiB frame limit before authentication; windowed block transfer.
 
-## 2.0.0, 1.0.0 - 2026-11-28
+### 2.0.0, 1.0.0
 
 - The protocol as its own module; the application names its DHT topic.

@@ -10,6 +10,10 @@
     "type": "git",
     "url": "git+https://github.com/Olexan-art/hromada.git"
   },
+  "homepage": "https://github.com/Olexan-art/hromada#readme",
+  "bugs": {
+    "url": "https://github.com/Olexan-art/hromada/issues"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
