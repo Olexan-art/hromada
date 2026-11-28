@@ -42,7 +42,7 @@ const changes = await m.call("nas", "get-changes", { since: lastSync }, { timeou
 { onFileOffer: (peer, meta) => join(inbox, safeName(meta.name)) } })`; an interrupted transfer resumes),
 or a stream: `const s = mesh.node.openStream(dev, "backup"); s.write(chunk)` (respect `false` -> wait for `"drain"`).
 
-**Store 1M JSON records small:** that is the sister library `recpack` (`packTable` / `pack`), not hromada.
+**Store 1M JSON records small:** that is the sister library `@hromada/recpack` (`packTable` / `pack`), not hromada.
 
 **Internet without LAN:** pass `relay: { host, port }` (run `startRelay()` from `hromada/relay` on any VPS both reach) or
 `dht: true` (needs `npm i hyperswarm`). A relayed peer moves to a direct link by itself when one appears.
