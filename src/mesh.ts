@@ -1,4 +1,4 @@
-// pvlink/mesh (4.3): a mesh in three lines - no keys to make, no credentials to sign by hand.
+// hromada/mesh (4.3): a mesh in three lines - no keys to make, no credentials to sign by hand.
 //
 //   const mesh = await createMesh({ dir: "./mesh-a", name: "laptop" });       // the first device founds the mesh
 //   const invite = mesh.createInvite({ ttl: "10m" });                         // one short string (or a QR code)
@@ -23,13 +23,15 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { isObj } from "./checks.js";
 import { devOf } from "./cred.js";
 import { PeerNode } from "./node.js";
-import { PvlinkError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
+import { HromadaError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
 import { relayDial, relayRoom } from "./relay.js";
 import type { SwarmOptions } from "./swarm.js";
 import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
 
 const INVITE_NAME = "~invite";
-const PREFIX = "pvlink://";
+const PREFIX = "hromada://";
+/** invites made by 4.3 (named pvlink then) are read too */
+const OLD_PREFIX = "pvlink://";
 const ZERO_KEM = b64url(new Uint8Array(32));
 const MAX_KNOWN = 256;
 /** Identities a device holds: the main one and seven more, for processes of one computer that are open at once. */
@@ -46,7 +48,7 @@ export interface MeshOptions {
   port?: number;
   /** LAN discovery's UDP port; 0 turns it off. */
   discoveryPort?: number;
-  /** A pvlink relay both sides can reach (see pvlink/relay): members that cannot reach each other meet there. */
+  /** A hromada relay both sides can reach (see hromada/relay): members that cannot reach each other meet there. */
   relay?: { host: string; port: number };
   /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
   dht?: boolean | SwarmOptions;
@@ -105,7 +107,7 @@ export function parseTtl(t: string | number | undefined, fallback = 10 * 60_000)
   if (t === undefined) return fallback;
   if (typeof t === "number") return t > 0 ? t : fallback;
   const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/.exec(t.trim());
-  if (!m) throw new PvlinkError("bad_ttl", `ttl ${t}: a number and ms, s, m, h or d`);
+  if (!m) throw new HromadaError("bad_ttl", `ttl ${t}: a number and ms, s, m, h or d`);
   return Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[(m[2] ?? "ms") as "ms"]);
 }
 
@@ -134,9 +136,10 @@ function encodeInvite(x: Invite): string {
 
 /** Reads an invite (it is not checked here: the founder checks it when the guest comes). */
 export function decodeInvite(s: string): Invite {
-  const bad = () => new PvlinkError("bad_invite", "not a pvlink invite");
-  if (typeof s !== "string" || !s.startsWith(PREFIX)) throw bad();
-  let b: Uint8Array; try { b = fromB64url(s.slice(PREFIX.length).trim()); } catch { throw bad(); }
+  const bad = () => new HromadaError("bad_invite", "not a hromada invite");
+  const pre = typeof s !== "string" ? "" : s.startsWith(PREFIX) ? PREFIX : s.startsWith(OLD_PREFIX) ? OLD_PREFIX : "";
+  if (!pre) throw bad();
+  let b: Uint8Array; try { b = fromB64url(s.slice(pre.length).trim()); } catch { throw bad(); }
   if (b.length < 167 || b[0] !== 1) throw bad();
   let o = 1;
   const take = (n: number) => { const x = b.subarray(o, o + n); o += n; return x; };
@@ -164,7 +167,7 @@ function load(dir: string): MeshState | null {
   const f = join(dir, "mesh.json");
   if (!existsSync(f)) return null;
   const s: unknown = JSON.parse(readFileSync(f, "utf8"));
-  if (!isObj(s) || s.v !== 1 || typeof s.mesh !== "string" || typeof s.devSeed !== "string") throw new PvlinkError("bad_state", `${f}: not a mesh state`);
+  if (!isObj(s) || s.v !== 1 || typeof s.mesh !== "string" || typeof s.devSeed !== "string") throw new HromadaError("bad_state", `${f}: not a mesh state`);
   return s as unknown as MeshState;
 }
 function save(dir: string, s: MeshState) {
@@ -176,7 +179,7 @@ function save(dir: string, s: MeshState) {
 
 /** Adds an invite to a founder's state and returns it (the state is saved by the caller). */
 function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): { invite: string; dev: string } {
-  if (!st.issuerSeed) throw new PvlinkError("not_founder", "only the device that founded the mesh can invite");
+  if (!st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can invite");
   const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
   const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
   st.invites.push({ dev: g.dev, exp, ...(o.role ? { role: cleanName(o.role, "") } : {}) });
@@ -191,8 +194,8 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
  */
 export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): string {
   const st = load(o.dir);
-  if (!st) throw new PvlinkError("no_mesh", `no mesh in ${o.dir}`);
-  if (!st.port) throw new PvlinkError("no_port", "open the mesh once first (its port goes into the invite)");
+  if (!st) throw new HromadaError("no_mesh", `no mesh in ${o.dir}`);
+  if (!st.port) throw new HromadaError("no_port", "open the mesh once first (its port goes into the invite)");
   const r = makeInvite(st, st.port, o);
   save(o.dir, st);
   return r.invite;
@@ -230,7 +233,7 @@ export class Mesh {
 
   private constructor(private st: MeshState, private o: MeshOptions, private slot = 0, private lock = "") {
     const id = slot === 0 ? st : st.slots?.[slot - 1];
-    if (!id) throw new PvlinkError("no_slot", `this device has no identity ${slot}`);
+    if (!id) throw new HromadaError("no_slot", `this device has no identity ${slot}`);
     this.self = { cred: id.cred, csig: id.csig, devSeed: fromB64url(id.devSeed) };
     this.node = new PeerNode({
       privateBeacon: true,
@@ -268,7 +271,7 @@ export class Mesh {
     const order = o.slot === "auto" ? Array.from({ length: n }, (_, i) => i) : [o.slot ?? 0];
     let slot = -1, lock: string | null = null;
     for (const i of order) { if (i < 0 || i >= n) continue; lock = lockSlot(o.dir, i); if (lock) { slot = i; break; } }
-    if (!lock) throw new PvlinkError("busy", o.slot === "auto" ? `every identity in ${o.dir} is held by a process` : `identity ${o.slot ?? 0} in ${o.dir} is held by another process (slot: "auto" takes a free one)`);
+    if (!lock) throw new HromadaError("busy", o.slot === "auto" ? `every identity in ${o.dir} is held by a process` : `identity ${o.slot ?? 0} in ${o.dir} is held by another process (slot: "auto" takes a free one)`);
     const m = new Mesh(st, o, slot, lock);
     try { await m.start(); } catch (e) { m.unlock(); throw e; }
     return m;
@@ -346,7 +349,7 @@ export class Mesh {
    * the mesh can make one. `role` is told to the device that joins; `addrs` adds "host:port" addresses (a public one).
    */
   createInvite(o: { ttl?: string | number; role?: string; addrs?: string[] } = {}): string {
-    if (this.slot !== 0) throw new PvlinkError("not_main", "invites are made by the main process (or createInviteOffline)");
+    if (this.slot !== 0) throw new HromadaError("not_main", "invites are made by the main process (or createInviteOffline)");
     const r = makeInvite(this.st, this.node.port, { ...o, ...(this.o.relay ? { relay: this.o.relay } : {}) });
     this.persist();
     this.lobby(r.dev, "");
@@ -355,10 +358,10 @@ export class Mesh {
 
   private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
     const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
-    if (!inv || !this.st.issuerSeed) throw new PvlinkError("refused");
+    if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
     const more = Array.isArray(b.more) ? b.more.slice(0, MESH_SLOTS - 1).filter((d): d is string => typeof d === "string" && d.length < 64) : [];
-    let pub: Uint8Array; try { pub = fromB64url(b.dev); } catch { throw new PvlinkError("refused"); }
-    if (pub.length !== 32) throw new PvlinkError("refused");
+    let pub: Uint8Array; try { pub = fromB64url(b.dev); } catch { throw new HromadaError("refused"); }
+    if (pub.length !== 32) throw new HromadaError("refused");
     this.used.add(inv.dev); // used: the guest identity is refused from now on
     this.st.invites = this.st.invites.filter((i) => i !== inv);
     const name = cleanName(b.name, "device");
@@ -373,7 +376,7 @@ export class Mesh {
 
   /** Founder only: a member that may not come back (told to every member it meets). */
   revoke(dev: string) {
-    if (!this.st.issuerSeed) throw new PvlinkError("not_founder", "only the device that founded the mesh can revoke");
+    if (!this.st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can revoke");
     if (!this.st.revoked.includes(dev)) this.st.revoked.push(dev);
     delete this.st.known[dev];
     this.persist();
@@ -454,7 +457,7 @@ export class Mesh {
   /** Serves a method to members (a guest identity is refused). */
   serve(method: string, check: (body: unknown) => boolean, fn: (member: MeshMember, body: unknown) => unknown) {
     this.node.serve(method, check, (p, b) => {
-      if (p.name === INVITE_NAME) throw new PvlinkError("refused");
+      if (p.name === INVITE_NAME) throw new HromadaError("refused");
       return fn(this.members().find((m) => m.dev === p.dev) ?? { dev: p.dev, name: p.name, caps: [] }, b);
     });
   }
@@ -462,7 +465,7 @@ export class Mesh {
   /** Calls a member by device id or by name. */
   call(target: string, method: string, body: unknown = null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
     const m = this.members().find((x) => x.dev === target) ?? this.members().find((x) => x.name === target);
-    if (!m) return Promise.reject(new PvlinkError("gone"));
+    if (!m) return Promise.reject(new HromadaError("gone"));
     return this.counted(m.dev, () => this.node.call(m.dev, method, body, o));
   }
 
@@ -480,10 +483,10 @@ export class Mesh {
     const tried = new Set<string>(), t0 = Date.now(), waitMs = o.waitMs ?? 5000;
     let last: unknown = null;
     for (;;) {
-      if (o.signal?.aborted) throw new PvlinkError("aborted");
+      if (o.signal?.aborted) throw new HromadaError("aborted");
       const c = this.members().filter((m) => fits(m) && !tried.has(m.dev)).sort((a, b) => (this.busy.get(a.dev) ?? 0) - (this.busy.get(b.dev) ?? 0) || Math.random() - 0.5);
       if (!c.length) {
-        if (Date.now() - t0 >= waitMs) throw last ?? new PvlinkError("no_peer", `no member with ${sel.cap ? "cap " + sel.cap : "name " + sel.name}`);
+        if (Date.now() - t0 >= waitMs) throw last ?? new HromadaError("no_peer", `no member with ${sel.cap ? "cap " + sel.cap : "name " + sel.name}`);
         await new Promise((r) => setTimeout(r, 50));
         continue;
       }
@@ -511,9 +514,9 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
   const had = load(o.dir);
   if (had) {
     if (had.issuers.includes(b64url(x.issuer))) return Mesh.open(o);
-    throw new PvlinkError("other_mesh", `${o.dir} already holds another mesh`);
+    throw new HromadaError("other_mesh", `${o.dir} already holds another mesh`);
   }
-  if (x.exp <= Date.now()) throw new PvlinkError("expired", "the invite has expired");
+  if (x.exp <= Date.now()) throw new HromadaError("expired", "the invite has expired");
   const g = guestCred(x.seed, x.exp), founder = b64url(x.founder);
   const guest: LanSelf = { cred: b64url(utf8(canonicalJson(g.body))), csig: b64url(x.csig), devSeed: x.seed };
   const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
@@ -524,11 +527,11 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
     if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, deadline - Date.now()));
     while (!here() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100)); // LAN discovery
-    if (!here()) throw new PvlinkError("gone", "the founder could not be reached");
+    if (!here()) throw new HromadaError("gone", "the founder could not be reached");
     const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed)), name = cleanName(o.name, os.hostname());
     const extraSeeds = Array.from({ length: MESH_SLOTS - 1 }, () => ed25519.utils.randomSecretKey());
     const r = (await n.call(founder, "pvm-enroll", { dev, name, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 })) as Record<string, unknown>;
-    if (!isObj(r) || typeof r.cred !== "string" || typeof r.csig !== "string" || typeof r.mesh !== "string" || typeof r.secret !== "string") throw new PvlinkError("refused", "the founder's answer is not a credential");
+    if (!isObj(r) || typeof r.cred !== "string" || typeof r.csig !== "string" || typeof r.mesh !== "string" || typeof r.secret !== "string") throw new HromadaError("refused", "the founder's answer is not a credential");
     const st: MeshState = {
       v: 1, mesh: r.mesh, secret: r.secret, issuers: [b64url(x.issuer)], founder, devSeed: b64url(devSeed), cred: r.cred, csig: r.csig, name,
       ...(typeof r.role === "string" && r.role ? { role: r.role } : {}),

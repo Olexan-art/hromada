@@ -3,6 +3,21 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.0.0 - unreleased
+
+- The package is **hromada** (it was pvlink, never published): `npm i hromada`, the command `hromada` (`hromada init`,
+  `invite`, `join`, `members`, `hromada mcp expose`, `hromada mcp bridge`), the folder `~/.hromada`. `HromadaError`;
+  `PvlinkError` stays as a deprecated alias. Invites start `hromada://` (`pvlink://` ones from 4.3 are read too).
+- **The wire is unchanged**: the tag `pv-lan/1`, every message type (`pvm-*` included) and the relay's room names, so
+  peers of every version still meet.
+- The crawl layer (`pvlink/crawl`, LanNode: tasks, pages, a crawl's standby copy) has left the package for the application
+  it belongs to; its types (LanTask, TaskEnd, TaskCode, CrawlCopy) and options (onTask, onKeep, onUnkeep, onPages,
+  onPagesAck) went with it. A layer of one's own is a subclass of PeerNode that registers its message types; `Conn`,
+  `Msg`, `AppMsg`, `CORE_CHECKS`, `verdictOf`, `isObj`, `safely`, `devOf` are exported for it. The binary block frame
+  (bin1) names its two numbers `tag` and `seq`.
+- `bench/wire.ts` measures a stream (st1): 502 MB/s with AES-256-GCM, 139 MB/s with the JS XChaCha, two processes on one
+  machine, 1 MB writes.
+
 ## 4.3.0 - 2026-11-28
 
 - `pvlink/mesh`: a mesh in three lines - `createMesh` founds one (or opens the one kept in a folder), `createInvite` gives

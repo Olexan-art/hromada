@@ -1,4 +1,4 @@
-// pvlink: every message checked at the edge, before this library's logic or the application sees it.
+// hromada: every message checked at the edge, before this library's logic or the application sees it.
 // A peer with a valid credential is still a stranger's program: before a message reaches this library's logic or the
 // app, its type's shape is checked. An unknown type is ignored (a newer peer's message, or an application type this
 // node has no handler for); a known type with a body that does not fit ends the connection (bad_frame). Limits are

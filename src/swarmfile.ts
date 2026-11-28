@@ -1,4 +1,4 @@
-// pvlink 4.0 (mf1): one file from several peers at once. The owner signs a manifest - the file's size, its chunk size, the
+// 4.0 (mf1): one file from several peers at once. The owner signs a manifest - the file's size, its chunk size, the
 // SHA-256 of every chunk and of the whole - with its device key; any peer holding the file (or part of it) serves chunks
 // by index; a fetching peer asks different peers for different chunks, checks every chunk against the manifest as it
 // arrives, drops a peer that sent a wrong one, and writes `.part`, renamed once the whole file matches.
@@ -11,7 +11,7 @@ import { lstat, open, rename, rm, type FileHandle } from "node:fs/promises";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { isU32, safely } from "./checks.js";
 import type { Conn, Msg } from "./conn.js";
-import { PvlinkError } from "./proto.js";
+import { HromadaError } from "./proto.js";
 import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
 
 /** A signed description of a file: enough to fetch it from anyone and check every chunk. */
@@ -24,13 +24,13 @@ const body = (m: Omit<FileManifest, "sig"> | FileManifest) => { const { sig: _s,
 /** Reads a file and signs its manifest with the owner's device key (`self.devSeed`; `owner` is its device id). */
 export async function makeManifest(path: string, owner: { dev: string; devSeed: Uint8Array }, o: { name?: string; chunk?: number } = {}): Promise<FileManifest> {
   const chunk = o.chunk ?? MAX_CHUNK;
-  if (!Number.isSafeInteger(chunk) || chunk < 1024 || chunk > MAX_CHUNK) throw new PvlinkError("bad_chunk", `chunk ${chunk}: 1 KB to 1 MB`);
+  if (!Number.isSafeInteger(chunk) || chunk < 1024 || chunk > MAX_CHUNK) throw new HromadaError("bad_chunk", `chunk ${chunk}: 1 KB to 1 MB`);
   const fh = await open(path, "r");
   try {
     const size = (await fh.stat()).size, whole = createHash("sha256"), chunks: string[] = [], buf = Buffer.allocUnsafe(chunk);
     for (let at = 0; at < size; at += chunk) {
       const n = Math.min(chunk, size - at); let got = 0;
-      while (got < n) { const { bytesRead } = await fh.read(buf, got, n - got, at + got); if (!bytesRead) throw new PvlinkError("io", "the file changed while it was read"); got += bytesRead; }
+      while (got < n) { const { bytesRead } = await fh.read(buf, got, n - got, at + got); if (!bytesRead) throw new HromadaError("io", "the file changed while it was read"); got += bytesRead; }
       const c = buf.subarray(0, n); whole.update(c); chunks.push(createHash("sha256").update(c).digest("hex"));
     }
     const m: Omit<FileManifest, "sig"> = { v: 1, name: o.name ?? path.split(/[\\/]/).pop()!, size, chunk, sha256: whole.digest("hex"), chunks, owner: owner.dev };
@@ -45,7 +45,7 @@ export async function makeManifest(path: string, owner: { dev: string; devSeed: 
 export function signManifest(desc: { name: string; size: number; chunk: number; sha256: string; chunks: Array<string | { sha256: string }> }, owner: { dev: string; devSeed: Uint8Array }): FileManifest {
   const m: Omit<FileManifest, "sig"> = { v: 1, name: desc.name, size: desc.size, chunk: desc.chunk, sha256: desc.sha256, chunks: desc.chunks.map((c) => (typeof c === "string" ? c : c.sha256)), owner: owner.dev };
   const full = { ...m, sig: b64url(ed25519.sign(body(m), owner.devSeed)) };
-  if (!checkManifest(full)) throw new PvlinkError("bad_manifest", "the description does not make a valid manifest (chunk size 1 KB - 1 MB, one hash a chunk)");
+  if (!checkManifest(full)) throw new HromadaError("bad_manifest", "the description does not make a valid manifest (chunk size 1 KB - 1 MB, one hash a chunk)");
   return full;
 }
 
@@ -71,7 +71,7 @@ export class SwarmFiles {
 
   /** Serves a file's chunks to peers that ask (all of them, or only `have` when it is partly here). */
   share(m: FileManifest, path: string, have?: Iterable<number>) {
-    if (!checkManifest(m)) throw new PvlinkError("bad_manifest");
+    if (!checkManifest(m)) throw new HromadaError("bad_manifest");
     this.shared.set(m.sha256, { m, path, have: have ? new Set(have) : null });
   }
   unshare(sha256: string) { const s = this.shared.get(sha256); this.shared.delete(sha256); void s?.fh?.then((h) => h.close()).catch(() => {}); }

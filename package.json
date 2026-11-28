@@ -1,14 +1,14 @@
 {
-  "name": "@gllmolfar/pvlink",
-  "version": "4.3.0",
+  "name": "hromada",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
-  "description": "Peers find each other on the local network and on a public DHT, prove who they are with issuer-signed device credentials, and talk over an encrypted channel. No server of ours.",
+  "description": "Zero-server encrypted P2P mesh for Node.js and AI agents: Noise XX, AES-256-GCM, invites, RPC, streams, multi-peer files, MCP over the mesh.",
   "license": "Apache-2.0",
   "author": "Olexan-art",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Olexan-art/pvlink.git"
+    "url": "git+https://github.com/Olexan-art/hromada.git"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -29,10 +29,6 @@
     "./relay": {
       "types": "./dist/relay.d.ts",
       "import": "./dist/relay.js"
-    },
-    "./crawl": {
-      "types": "./dist/crawl.d.ts",
-      "import": "./dist/crawl.js"
     },
     "./mesh": {
       "types": "./dist/mesh.d.ts",
@@ -57,7 +53,7 @@
     "node": ">=22.15"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --import tsx --test test/*.test.ts",
     "prepack": "npm run build",
@@ -84,6 +80,18 @@
     "typescript": "7.0.2"
   },
   "bin": {
-    "pvlink-mcp": "./dist/mcpcli.js"
-  }
+    "hromada": "./dist/cli.js"
+  },
+  "keywords": [
+    "p2p",
+    "mesh",
+    "noise",
+    "encryption",
+    "rpc",
+    "mcp",
+    "ai-agents",
+    "lan",
+    "hyperswarm",
+    "file-transfer"
+  ]
 }

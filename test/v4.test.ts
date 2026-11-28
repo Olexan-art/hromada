@@ -13,7 +13,7 @@ const until = async (f: () => boolean, ms = 3000) => { const t0 = Date.now(); wh
 const node = (name: string) => { const d = testDevice(name); return { d, n: new PeerNode({ self: () => d, issuers: [ISSUER_PUB], discoveryPort: 0 }) }; };
 const join2 = (a: PeerNode, b: PeerNode) => { const [x, y] = memoryPair(); a.adopt(x); b.adopt(y); };
 
-test("the main export is the core; the crawl layer is pvlink/crawl", () => {
+test("the main export is the core; 5.0: no crawl layer in the package", () => {
   assert.equal("PeerNode" in pvlink, true);
   assert.equal("LanNode" in pvlink, false);
 });

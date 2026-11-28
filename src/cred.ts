@@ -1,4 +1,4 @@
-// pvlink: device credentials signed by an issuer (who a peer is; what it may do is the application's decision).
+// hromada: device credentials signed by an issuer (who a peer is; what it may do is the application's decision).
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { b64url, fromB64url, fromUtf8 } from "./util.js";
 import { isObj } from "./checks.js";

@@ -1,4 +1,4 @@
-// pvlink/testing: what a test of an application built on pvlink needs - a throwaway issuer, devices with credentials,
+// hromada/testing: what a test of an application built on hromada needs - a throwaway issuer, devices with credentials,
 // and a pair of connected wires in memory (no sockets, no ports). Not for production: the issuer's seed is public.
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";

@@ -1,6 +1,6 @@
-// pvlink/mcp (4.3): a local MCP server on one computer, used from an AI client on another - no public HTTPS, no open port,
+// hromada/mcp (4.3): a local MCP server on one computer, used from an AI client on another - no public HTTPS, no open port,
 // no tunnel service. The server's computer runs it as it would locally (stdio) and exposes it to its mesh; the client's
-// computer runs a bridge in its place, and the bridge carries the stdio bytes over a pvlink stream (Noise XX, AES-256-GCM).
+// computer runs a bridge in its place, and the bridge carries the stdio bytes over a hromada stream (Noise XX, AES-256-GCM).
 //
 //   exposeMcp(mesh, { as: "files", cmd: "python my_mcp_server.py" })     // on the computer with the server
 //   bridgeMcp(mesh, { server: "files" })                                // the AI client starts this instead of the server
@@ -11,7 +11,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import type { Mesh, MeshMember } from "./mesh.js";
-import { PvlinkError } from "./proto.js";
+import { HromadaError } from "./proto.js";
 import type { PvStream } from "./stream.js";
 
 export const MCP_KIND = "pvm-mcp";
@@ -63,13 +63,13 @@ function into(r: Readable, s: PvStream) {
  * with the stream. Returns a function that stops exposing it (running sessions are ended).
  */
 export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
-  if (!NAME.test(o.as)) throw new PvlinkError("bad_name", `${o.as}: letters, digits, dot, dash, underscore`);
+  if (!NAME.test(o.as)) throw new HromadaError("bad_name", `${o.as}: letters, digits, dot, dash, underscore`);
   const servers = exposed.get(mesh) ?? new Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>();
   if (!exposed.has(mesh)) {
     exposed.set(mesh, servers);
     mesh.node.onStream(MCP_KIND, (peer, s) => header(s, (h) => session(mesh, servers, peer.dev, s, h)));
   }
-  if (servers.has(o.as)) throw new PvlinkError("taken", `${o.as} is exposed already`);
+  if (servers.has(o.as)) throw new HromadaError("taken", `${o.as} is exposed already`);
   servers.set(o.as, { o, live: new Set() });
   mesh.advertise({ caps: [...new Set([...mesh.caps, "mcp:" + o.as])] });
   return () => {
@@ -121,14 +121,14 @@ export interface BridgeOptions {
  * `no_peer` when no member exposes it in time.
  */
 export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "ended" | "closed" }> {
-  if (!NAME.test(o.server)) throw new PvlinkError("bad_name", `${o.server}: letters, digits, dot, dash, underscore`);
+  if (!NAME.test(o.server)) throw new HromadaError("bad_name", `${o.server}: letters, digits, dot, dash, underscore`);
   const input = o.stdin ?? process.stdin, output = o.stdout ?? process.stdout;
   input.pause(); // what the client writes before the stream is open waits here
   const t0 = Date.now(), waitMs = o.waitMs ?? 30_000, cap = "mcp:" + o.server;
   const pick = () => mesh.members().filter((m) => m.caps.includes(cap) && (!o.peer || m.dev === o.peer || m.name === o.peer))[0];
   let m = pick();
   while (!m && Date.now() - t0 < waitMs) { await new Promise((r) => setTimeout(r, 100)); m = pick(); }
-  if (!m) throw new PvlinkError("no_peer", `no member exposes ${o.server}`);
+  if (!m) throw new HromadaError("no_peer", `no member exposes ${o.server}`);
   const s = mesh.node.openStream(m.dev, MCP_KIND);
   s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
   return new Promise((resolve) => {

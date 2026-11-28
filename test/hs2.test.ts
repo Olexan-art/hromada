@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import type { LanOptions } from "../src/index.js";
-import { LanNode } from "../src/crawl.js";
+import type { TestOptions as LanOptions } from "./pages.js";
+import { TestNode as LanNode } from "./pages.js";
 import { ISSUER_PUB, memoryPair, testDevice } from "../src/testing.js";
 
 const until = async (f: () => boolean, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 5)); return f(); };

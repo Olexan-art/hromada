@@ -6,12 +6,12 @@
 // Addresses: Hyperswarm knows a peer's address to reach it; this module never reads it, logs it or passes it on.
 import { createRequire } from "node:module";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { PvlinkError, type PeerNode, type Wire } from "./lan.js";
+import { HromadaError, type PeerNode, type Wire } from "./lan.js";
 import { utf8 } from "./util.js";
 
 /**
  * The topic a network meets under, from its name: everyone running it joins this one; who may stay is decided by the
- * credential check, not by it. The app names its network (pvlink 2.0: there is no default).
+ * credential check, not by it. The app names its network (2.0: there is no default).
  */
 export const swarmTopic = (name: string): Uint8Array => sha256(utf8(name));
 /**
@@ -32,7 +32,7 @@ export interface SwarmOptions {
 }
 
 export class SwarmLink {
-  private topic(): Uint8Array { if (this.o.topic?.length !== 32) throw new PvlinkError("no_topic", "SwarmLink: a 32-byte topic is required (swarmTopic(name))"); return this.o.topic; }
+  private topic(): Uint8Array { if (this.o.topic?.length !== 32) throw new HromadaError("no_topic", "SwarmLink: a 32-byte topic is required (swarmTopic(name))"); return this.o.topic; }
   /** Hyperswarm, loaded at start (an optional dependency): only the calls this class makes. */
   private swarm: { on(ev: "connection", f: (conn: Wire & { on(ev: "error", f: () => void): unknown }) => void): unknown; join(topic: Buffer, o: { server: boolean; client: boolean }): { flushed(): Promise<void> }; destroy(): Promise<void> } | null = null;
   /** Peers met through the DHT so far (connections, not computers: one computer may come twice). */

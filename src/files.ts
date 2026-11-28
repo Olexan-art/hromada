@@ -1,4 +1,4 @@
-// pvlink: files of any kind between peers (file1) - offered, decided by the receiver, sent in chunks with a window,
+// hromada: files of any kind between peers (file1) - offered, decided by the receiver, sent in chunks with a window,
 // written to <path>.part and renamed when size and SHA-256 match, resumed only from a part of the same file.
 import { lstat, open, readFile, rename, rm, statfs, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -23,8 +23,8 @@ export class FileService {
   /** A file message from a peer: true when it was one. */
   handle(c: Conn, m: Msg): boolean {
     const dev = c.peer!.dev;
-    if (m.t === "fileOffer") { const id = Number((m.f as { id?: unknown }).id); void this.fileOffer(c, m.f).catch(() => c.send({ t: "fileReply", id, ok: false, code: "io" })); return true; }
-    if (m.t === "fileEnd") { void this.fileEnd(c, m.id).catch(() => c.send({ t: "fileDone", id: m.id, ok: false })); return true; }
+    if (m.t === "fileOffer") { const f = (m as { f: FileMeta }).f, id = Number((f as { id?: unknown }).id); void this.fileOffer(c, f).catch(() => c.send({ t: "fileReply", id, ok: false, code: "io" })); return true; }
+    if (m.t === "fileEnd") { const id = (m as { id: number }).id; void this.fileEnd(c, id).catch(() => c.send({ t: "fileDone", id, ok: false })); return true; }
     if (m.t === "fileReply" || m.t === "fileDone") { const w = this.fileWaits.get(dev + "|" + m.t + "|" + m.id); if (w) { this.fileWaits.delete(dev + "|" + m.t + "|" + m.id); w(m); } return true; }
     if (m.t === "fileAck") { const w = this.fileWaits.get(dev + "|ack|" + m.id + "|" + m.i); if (w) { this.fileWaits.delete(dev + "|ack|" + m.id + "|" + m.i); w(m); } return true; }
     return false;
@@ -143,7 +143,7 @@ export class FileService {
     return new Promise((res) => { const t = setTimeout(() => { this.fileWaits.delete(key); res(null); }, ms); this.fileWaits.set(key, (m) => { clearTimeout(t); res(m); }); });
   }
   /**
-   * pvlink 3.1: a file of any kind to a peer that takes files (file1): offered first (the peer decides where it goes, or
+   * 3.1: a file of any kind to a peer that takes files (file1): offered first (the peer decides where it goes, or
    * refuses), then sent in chunks with `window` in flight, each acknowledged, resumed where an earlier try ended, and
    * checked whole by the peer at the end.
    */

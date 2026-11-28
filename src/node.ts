@@ -1,6 +1,6 @@
-// pvlink: the core node - discovery on the local network, connections from any transport, limits, an application's own
-// message types, files, statistics. It knows nothing of crawling: GLLmolfar's crawl messages are a layer on top of it
-// (crawl.ts, LanNode).
+// hromada: the core node - discovery on the local network, connections from any transport, limits, an application's own
+// message types, files, statistics. An application's protocol is a layer on top of it (a subclass that registers its own
+// message types, or handle/sendMsg).
 //
 // Addresses: a peer's address lives in its socket and nowhere else. Peers are known by device id; no event, error,
 // status, statistic or log line this module produces carries an address.
@@ -14,7 +14,7 @@ import { Conn, type Msg, type Wire } from "./conn.js";
 import { FileService } from "./files.js";
 import { SwarmFiles, type FileManifest, type SwarmFetchResult } from "./swarmfile.js";
 import { type PvStream, Streams } from "./stream.js";
-import { PvlinkError, LAN_DISCOVERY_PORT, LAN_PROTO, PROTO_CAPS, timingsOf, type Block, type FileResult, type LanCode, type LanOptions, type LanStats, type PeerInfo } from "./proto.js";
+import { HromadaError, LAN_DISCOVERY_PORT, LAN_PROTO, PROTO_CAPS, timingsOf, type Block, type FileResult, type LanCode, type LanOptions, type LanStats, type PeerInfo } from "./proto.js";
 
 type Handler = { check: (m: Record<string, unknown>) => boolean; on: (peer: PeerInfo, m: Record<string, unknown>, c: Conn) => void; layer: boolean };
 
@@ -54,23 +54,23 @@ export class PeerNode {
   }
 
   /**
-   * 3.4: an application's own message type - the layer above pvlink. `check` decides whether a message's body fits (a
-   * body that does not ends the connection, as for pvlink's own types); `on` gets the ones that fit. A peer that has no
+   * 3.4: an application's own message type - the layer above hromada. `check` decides whether a message's body fits (a
+   * body that does not ends the connection, as for the library's own types); `on` gets the ones that fit. A peer that has no
    * handler for the type ignores it, so a new type never breaks an older peer. Names: lower case, digits and dashes;
-   * prefix them with your application's (GLLmolfar: "gm-"). pvlink's own types, and types already taken, cannot be.
+   * prefix them with your application's (for instance "myapp-"). The library's own types, and types already taken, cannot be.
    */
   handle(type: string, check: (m: Record<string, unknown>) => boolean, on: (peer: PeerInfo, m: Record<string, unknown>) => void) {
-    if (!/^[a-z][a-z0-9-]{1,40}$/.test(type)) throw new PvlinkError("bad_type", `message type ${type}: lower case letters, digits and dashes`);
+    if (!/^[a-z][a-z0-9-]{1,40}$/.test(type)) throw new HromadaError("bad_type", `message type ${type}: lower case letters, digits and dashes`);
     this.register(type, check, (p, m) => on(p, m), false);
   }
   /** For a layer built into a subclass: its handler also gets the connection. */
   protected register(type: string, check: Handler["check"], on: Handler["on"], layer = true) {
-    if (Object.hasOwn(CORE_CHECKS, type) || this.handlers.has(type)) throw new PvlinkError("taken", `message type ${type} is pvlink's own or taken`);
+    if (Object.hasOwn(CORE_CHECKS, type) || this.handlers.has(type)) throw new HromadaError("taken", `message type ${type} is the library's own or taken`);
     this.handlers.set(type, { check, on, layer });
   }
   /** 3.4: sends an application message (see handle) to a connected peer; false when the peer is not connected. */
   sendMsg(dev: string, type: string, body: Record<string, unknown> = {}): boolean {
-    if (Object.hasOwn(CORE_CHECKS, type) || this.handlers.get(type)?.layer) throw new PvlinkError("taken", `message type ${type} is pvlink's own: use its own method`);
+    if (Object.hasOwn(CORE_CHECKS, type) || this.handlers.get(type)?.layer) throw new HromadaError("taken", `message type ${type} is the library's own: use its own method`);
     const c = this.byDev.get(dev); if (!c?.open) return false;
     c.send({ ...body, t: type } as unknown as Msg); return true;
   }
@@ -165,7 +165,7 @@ export class PeerNode {
       safely(() => this.o.onPeers?.(this.peers()), undefined);
     };
     c.onMsg = (x, m) => this.msg(x, m);
-    c.onBlock = (x, crawlId, batch, b) => this.blockFrame(x, crawlId, batch, b);
+    c.onBlock = (x, tag, seq, b) => this.blockFrame(x, tag, seq, b);
     c.onFileChunk = (x, id, i, data) => this.files.chunk(x, id, i, data);
     c.onBinary = (x, type, pt) => {
       if (pt.length < 6) return;
@@ -194,7 +194,7 @@ export class PeerNode {
   /** For a layer: a connection ended (`peerGone`: no other connection to that peer is open). */
   protected connEnded(_c: Conn, _peerGone: boolean) {}
   /** For a layer: a binary block frame (bin1). The core has no use for blocks. */
-  protected blockFrame(_c: Conn, _crawlId: number, _batch: number, _b: Block) {}
+  protected blockFrame(_c: Conn, _tag: number, _seq: number, _b: Block) {}
   /** The connection to a device, when one is open. */
   protected connOf(dev: string): Conn | undefined { const c = this.byDev.get(dev); return c?.open ? c : undefined; }
 
@@ -218,7 +218,7 @@ export class PeerNode {
    * gives the answer (a value or a promise; a throw is answered `failed`). Names: lower case, digits and dashes.
    */
   serve(method: string, check: (body: unknown) => boolean, fn: (peer: PeerInfo, body: unknown) => unknown) {
-    if (!/^[a-z][a-z0-9-]{1,40}$/.test(method)) throw new PvlinkError("bad_type", `method ${method}: lower case letters, digits and dashes`);
+    if (!/^[a-z][a-z0-9-]{1,40}$/.test(method)) throw new HromadaError("bad_type", `method ${method}: lower case letters, digits and dashes`);
     this.methods.set(method, { check, fn });
   }
   private async answer(c: Conn, m: { id: number; m: string; b?: unknown }) {
@@ -229,20 +229,20 @@ export class PeerNode {
     try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch { reply({ ok: false, code: "failed" }); }
   }
   /**
-   * Calls a method on a connected peer and resolves with its answer. Rejects with a PvlinkError: `gone` (not connected, or
+   * Calls a method on a connected peer and resolves with its answer. Rejects with a HromadaError: `gone` (not connected, or
    * it went), `unsupported` (a peer before 3.9), `timeout` (30 s by default), `aborted` (the signal), or the peer's own code
    * (`no_method`, `bad_request`, `failed`).
    */
   call(dev: string, method: string, body: unknown = null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
     const c = this.byDev.get(dev);
-    if (!c?.open) return Promise.reject(new PvlinkError("gone"));
-    if (!c.proto.includes("rpc1")) return Promise.reject(new PvlinkError("unsupported"));
-    if (o.signal?.aborted) return Promise.reject(new PvlinkError("aborted"));
+    if (!c?.open) return Promise.reject(new HromadaError("gone"));
+    if (!c.proto.includes("rpc1")) return Promise.reject(new HromadaError("unsupported"));
+    if (o.signal?.aborted) return Promise.reject(new HromadaError("aborted"));
     const id = this.nextCall++ >>> 0, k = dev + "|" + id;
     return new Promise((resolve, reject) => {
       const done = (r: { ok: boolean; b?: unknown; code?: string } | null, code?: string) => {
         clearTimeout(t); o.signal?.removeEventListener("abort", onAbort); this.calls.delete(k); this.callOn.delete(k);
-        if (r?.ok) resolve(r.b); else reject(new PvlinkError(code ?? r?.code ?? "gone"));
+        if (r?.ok) resolve(r.b); else reject(new HromadaError(code ?? r?.code ?? "gone"));
       };
       const onAbort = () => done(null, "aborted");
       const t = setTimeout(() => done(null, "timeout"), o.timeoutMs ?? 30_000);
@@ -259,7 +259,7 @@ export class PeerNode {
     return { peers: open.length, legacyPeers: open.filter((c) => !c.proto.includes("kdf2")).length, noPrivateHello: open.filter((c) => !c.proto.includes("ph1")).length, opened: { ...this.opened },
       frames: { in: t.rxFrames, out: t.txFrames }, bytes: { in: t.rxBytes, out: t.txBytes }, rekeys: t.rekeys, refused: { ...this.refusedBy } };
   }
-  /** pvlink 3.1: a file of any kind to a peer that takes files (file1); see FileService.sendFile. */
+  /** 3.1: a file of any kind to a peer that takes files (file1); see FileService.sendFile. */
   sendFile(dev: string, src: string, o?: Parameters<FileService["sendFile"]>[2]): Promise<FileResult> { return this.files.sendFile(dev, src, o); }
   peers(): PeerInfo[] { return [...this.byDev.values()].filter((c) => c.open).map((c) => ({ ...c.peer! })); }
   /** The protocol additions a connected peer shares with this one (PROTO_CAPS). */

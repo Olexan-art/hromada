@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// pvlink-mcp (4.3): a local MCP server used from another computer, over pvlink. See pvlink/mcp.
+// hromada: the command. A mesh of one's own computers, and (5.0) a local MCP server used from another one. See hromada/mesh, hromada/mcp.
 //
-//   on the computer with the server (once):   pvlink-mcp init --name gpu-box
-//                                             pvlink-mcp expose --as files --cmd "python my_mcp_server.py"
-//                                             pvlink-mcp invite              (prints one line; valid 10 minutes)
-//   on the laptop (once):                     pvlink-mcp join pvlink://...  --name laptop
-//   in the AI client's MCP config:            command "npx", args ["pvlink-mcp", "bridge", "--server", "files"]
+//   on the computer with the server (once):   hromada init --name gpu-box
+//                                             hromada mcp expose --as files --cmd "python my_mcp_server.py"
+//                                             hromada invite                 (prints one line; valid 10 minutes)
+//   on the laptop (once):                     hromada join hromada://...  --name laptop
+//   in the AI client's MCP config:            command "npx", args ["hromada", "mcp", "bridge", "--server", "files"]
 //
 // stdout belongs to MCP in `bridge`: everything this tool says goes to stderr.
 import os from "node:os";
@@ -14,24 +14,25 @@ import { bridgeMcp, exposeMcp } from "./mcp.js";
 import { createInviteOffline, createMesh, joinMesh, type MeshOptions } from "./mesh.js";
 
 const say = (s: string) => process.stderr.write(s + "\n");
-const argv = process.argv.slice(2), cmd = argv[0] ?? "help";
+// "hromada mcp expose" and "hromada mcp bridge": the word mcp is dropped ("expose" and "bridge" alone work too)
+const raw = process.argv.slice(2), argv = raw[0] === "mcp" ? raw.slice(1) : raw, cmd = argv[0] ?? "help";
 const flag = (n: string): string | undefined => { const i = argv.indexOf("--" + n); return i > 0 ? argv[i + 1] : undefined; };
 const has = (n: string) => argv.includes("--" + n);
 const hostPort = (s: string | undefined) => { if (!s) return undefined; const i = s.lastIndexOf(":"); return { host: s.slice(0, i), port: Number(s.slice(i + 1)) }; };
 
-const HELP = `pvlink-mcp - a local MCP server used from another computer, end-to-end encrypted, no open port
+const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no server and no open port
 
   init    [--name N]                       found a mesh on this computer
   invite  [--ttl 10m] [--addr host:port]   print a one-time invite (the mesh must be open here: expose, or init once)
   join    <invite> [--name N]              join a mesh with an invite
-  expose  --as NAME --cmd "COMMAND" [--allow a,b]   serve a stdio MCP server to the mesh (keeps running)
-  bridge  --server NAME [--peer P]         run in the AI client's MCP config instead of the server
+  mcp expose --as NAME --cmd "COMMAND" [--allow a,b]   serve a stdio MCP server to the mesh (keeps running)
+  mcp bridge --server NAME [--peer P]      run in the AI client's MCP config instead of the server
   members                                  who is connected now
 
-  every command: --dir D (default ~/.pvlink/mcp)  --relay host:port  --dht  --port P`;
+  every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P`;
 
 async function main() {
-  const dir = flag("dir") ?? join(os.homedir(), ".pvlink", "mcp");
+  const dir = flag("dir") ?? join(os.homedir(), ".hromada");
   const relay = hostPort(flag("relay"));
   const base: MeshOptions = { dir, ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };
   switch (cmd) {
@@ -44,12 +45,12 @@ async function main() {
     case "invite": {
       const addr = flag("addr");
       process.stdout.write(createInviteOffline({ dir, ...(flag("ttl") ? { ttl: flag("ttl") } : {}), ...(addr ? { addrs: [addr] } : {}), ...(relay ? { relay } : {}) }) + "\n");
-      say("one device can join with it; the mesh must be open on this computer meanwhile (pvlink-mcp expose ...)");
+      say("one device can join with it; the mesh must be open on this computer meanwhile (hromada mcp expose ...)");
       return;
     }
     case "join": {
       const inv = argv[1];
-      if (!inv?.startsWith("pvlink://")) throw new Error("join <invite>: the invite starts with pvlink://");
+      if (!inv?.startsWith("hromada://") && !inv?.startsWith("pvlink://")) throw new Error("join <invite>: the invite starts with hromada://");
       const m = await joinMesh(inv, base);
       say(`joined mesh ${m.id} as "${m.name}"`);
       await m.stop();
@@ -90,4 +91,4 @@ async function main() {
   }
 }
 
-main().catch((e: Error) => { say(`pvlink-mcp: ${e.message}`); process.exit(1); });
+main().catch((e: Error) => { say(`hromada: ${e.message}`); process.exit(1); });

@@ -1,4 +1,4 @@
-// pvlink: one connection - framing, the handshake, the encrypted channel, rekeying, and the work budget per turn.
+// hromada: one connection - framing, the handshake, the encrypted channel, rekeying, and the work budget per turn.
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
@@ -9,7 +9,7 @@ import { createCipheriv, createDecipheriv } from "node:crypto";
 import { NoiseXX } from "./noise.js";
 import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
-import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LanTask, type PeerInfo, type Timings } from "./proto.js";
+import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type PeerInfo, type Timings } from "./proto.js";
 
 // ---------- one connection ----------
 
@@ -28,10 +28,9 @@ export interface Wire {
   setNoDelay?(v: boolean): unknown;
 }
 
-/** Stage 3: a running crawl's state, held by its helpers so they carry it on when its computer goes (docs/PLAN-P2P.md). */
-export interface CrawlCopy { crawlId: number; origin: string; queue: { url: string; depth: number }[]; done: string[]; remaining: number; maxRps: number; at: number }
-
-export type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "fileOffer"; f: FileMeta } | { t: "fileReply"; id: number; ok: boolean; have?: number; code?: string } | { t: "fileAck"; id: number; i: number } | { t: "fileEnd"; id: number } | { t: "fileDone"; id: number; ok: boolean } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
+export type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "fileOffer"; f: FileMeta } | { t: "fileReply"; id: number; ok: boolean; have?: number; code?: string } | { t: "fileAck"; id: number; i: number } | { t: "fileEnd"; id: number } | { t: "fileDone"; id: number; ok: boolean } | { t: "ping" } | { t: "bye" } | { t: "rpc"; id: number; m: string; b?: unknown } | { t: "rpcr"; id: number; ok: boolean; b?: unknown; code?: string } | { t: "cget"; id: number; f: string; i: number } | { t: "cnone"; id: number } | { t: "sopen"; id: number; s: string } | { t: "sclose"; id: number } | AppMsg;
+/** A layer's or an application's message (its type registered with `register`/`handle`). */
+export type AppMsg = { t: string; [k: string]: unknown };
 
 /** 3.6: what the node gives a connection beyond the basics. */
 /** aead2's nonce: 4 zero bytes, then the frame counter (big-endian), as the 24-byte one ends with it. */
@@ -50,14 +49,14 @@ export class Conn {
   near = false;
   /** What the other side's protocol adds (PROTO_CAPS it said in "hi"). */
   proto: string[] = [];
-  /** pvlink 3.0: received bytes as the chunks they came in, read without copying the whole buffer at each chunk. */
+  /** 3.0: received bytes as the chunks they came in, read without copying the whole buffer at each chunk. */
   private parts: Uint8Array[] = [];
   private have = 0;
   private peerX: string[] = [];
   private sendKeyAt = 0;
   private waiters: Array<() => void> = [];
   private blocked = false;
-  onBlock: (c: Conn, crawlId: number, batch: number, b: Block) => void = () => {};
+  onBlock: (c: Conn, tag: number, seq: number, b: Block) => void = () => {};
   onFileChunk: (c: Conn, id: number, index: number, data: Uint8Array) => void = () => {};
   /** 4.0: binary frames of type 3 and up (chunks of a shared file, stream data), for the node's services. */
   onBinary: (c: Conn, type: number, pt: Uint8Array) => void = () => {};
@@ -177,7 +176,7 @@ export class Conn {
     if (blocked) this.blocked = true;
   }
   private sentUnderKey = 0;
-  /** pvlink 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
+  /** 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
   get isBlocked() { return this.blocked; }
   drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
   private nonce(n: bigint): Uint8Array { const b = new Uint8Array(24); new DataView(b.buffer).setBigUint64(16, n); return b; }
@@ -211,12 +210,12 @@ export class Conn {
     this.sendKey = send; this.recvKey = recv;
     this.native = this.peerX.includes("aead2") && this.mine.includes("aead2");
   }
-  /** A packed block as a binary frame: 0x01 | type 1 | crawl id u32 | batch u32 | codec u8 | payload (only to a bin1 peer). */
-  sendBin(crawlId: number, batch: number, b: Block) {
+  /** A packed block as a binary frame: 0x01 | type 1 | tag u32 | seq u32 | codec u8 | payload (only to a bin1 peer; a layer names what tag and seq mean). */
+  sendBin(tag: number, seq: number, b: Block) {
     if (!this.sendKey || this.ended) return;
     this.rekeyIfDue();
     const head = new Uint8Array(11), v = new DataView(head.buffer);
-    head[0] = 0x01; head[1] = 1; v.setUint32(2, crawlId >>> 0); v.setUint32(6, batch >>> 0); head[10] = b.codec & 0xff;
+    head[0] = 0x01; head[1] = 1; v.setUint32(2, tag >>> 0); v.setUint32(6, seq >>> 0); head[10] = b.codec & 0xff;
     this.sealParts([head, b.payload]);
   }
   /** rk1: after REKEY_FRAMES frames or REKEY_MS, "rk" goes under the old key and the next frames under a key derived from it. */
@@ -335,9 +334,9 @@ export class Conn {
       const saidX = xList(m.x);
       if (saidX.join("\u0001") !== this.peerX.join("\u0001")) return this.end("bad_hello");
       this.ready = true;
-      // 0.4.21: what the other side can decode (compressed page blocks); an older version says nothing and gets plain records
+      // 0.4.21: what the other side can decode (block codecs); an older version says nothing
       this.caps = Array.isArray(m.caps) ? m.caps.filter((x) => typeof x === "string").slice(0, 16) : [];
-      // pvlink 3.0: what both sides add (a peer that said nothing gets the 1.x protocol)
+      // 3.0: what both sides add (a peer that said nothing gets the 1.x protocol)
       this.proto = this.mine.filter((x) => saidX.includes(x));
       if (this.need.some((x) => !this.proto.includes(x))) { this.ready = false; return this.end("old_peer"); }
       this.sendKeyAt = Date.now();

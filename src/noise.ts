@@ -1,4 +1,4 @@
-// pvlink: the Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256, noiseprotocol.org, revision 34), checked against the
+// hromada: the Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256, noiseprotocol.org, revision 34), checked against the
 // cacophony test vectors (test/noise.test.ts). Pure JS over the audited @noble primitives; no state outside the object.
 //
 //   -> e

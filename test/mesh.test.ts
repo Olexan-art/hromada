@@ -19,7 +19,8 @@ test("found, invite, join: one short string, a credential for the joiner's own k
   const A = await createMesh({ dir: join(d, "a"), name: "laptop", ...fast }); ms.push(A);
   assert.equal(A.isFounder, true);
   const inv = A.createInvite({ ttl: "10m", role: "worker", addrs: [`127.0.0.1:${A.port}`] });
-  assert.ok(inv.startsWith("pvlink://") && inv.length < 320, `short: ${inv.length}`);
+  assert.ok(inv.startsWith("hromada://") && inv.length < 320, `short: ${inv.length}`);
+  assert.deepEqual(decodeInvite("pvlink://" + inv.slice("hromada://".length)).exp, decodeInvite(inv).exp, "a 4.3 invite (pvlink://) is read too");
   const B = await joinMesh(inv, { dir: join(d, "b"), name: "gpu-box", caps: ["gpu"], ...fast }); ms.push(B);
   assert.equal(B.isFounder, false); assert.equal(B.role, "worker"); assert.equal(B.id, A.id);
   assert.ok(await until(() => A.members().some((m) => m.name === "gpu-box" && m.caps.includes("gpu") && m.role === "worker")));
@@ -43,7 +44,7 @@ test("an expired invite is refused before anything is dialled; ttl strings", asy
   await assert.rejects(joinMesh(inv, { dir: join(d, "b"), ...fast }), /expired/);
   assert.deepEqual([parseTtl("10m"), parseTtl("2h"), parseTtl("30s"), parseTtl(500)], [600_000, 7_200_000, 30_000, 500]);
   assert.throws(() => parseTtl("soon"));
-  assert.throws(() => decodeInvite("pvlink://AAAA"));
+  assert.throws(() => decodeInvite("hromada://AAAA"));
   const B = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`] }), { dir: join(d, "b2"), ...fast }); ms.push(B);
   assert.throws(() => B.createInvite(), /founded/);
 });

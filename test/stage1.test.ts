@@ -1,11 +1,11 @@
 // 3.2: timings per node, statistics without addresses, the in-memory wire pair of pvlink/testing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LanNode } from "../src/crawl.js";
+import { TestNode as LanNode } from "./pages.js";
 import { ISSUER_PUB, memoryPair, testDevice } from "../src/testing.js";
 
 const until = async (f: () => boolean, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 5)); return f(); };
-function joined(a: Partial<ConstructorParameters<typeof LanNode>[0]> = {}, b: Partial<ConstructorParameters<typeof LanNode>[0]> = {}) {
+function joined(a: Partial<import("./pages.js").TestOptions> = {}, b: Partial<import("./pages.js").TestOptions> = {}) {
   const da = testDevice("a"), db = testDevice("b");
   const A = new LanNode({ self: () => da, issuers: [ISSUER_PUB], discoveryPort: 0, ...a });
   const B = new LanNode({ self: () => db, issuers: [ISSUER_PUB], discoveryPort: 0, ...b });
@@ -64,8 +64,8 @@ test("an application's own message type: checked by its own check, ignored by a 
   assert.equal(B.sendMsg(back, "gm-hello", { text: "A has no handler" }), true);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(A.peers().length, 1, "a type without a handler is ignored");
-  assert.throws(() => A.sendMsg(dev, "pages", {}), /pvlink's own/);
-  assert.throws(() => B.handle("task", () => true, () => {}), /pvlink's own/);
+  assert.throws(() => A.sendMsg(dev, "rpc", {}), /own/);
+  assert.throws(() => B.handle("sopen", () => true, () => {}), /own/);
   assert.throws(() => B.handle("Bad Type", () => true, () => {}), /lower case/);
   A.sendMsg(dev, "gm-hello", { text: 5 });
   assert.ok(await until(() => B.refused.includes("bad_frame")), "a body that does not fit ends the connection");

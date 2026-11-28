@@ -1,9 +1,9 @@
-// pvlink/relay: for networks where holepunching fails (UDP blocked, symmetric NAT, an office firewall). A relay is a dumb
-// pipe: two clients that name the same room are joined byte for byte. It sees only what pvlink already encrypts (with a
+// hromada/relay: for networks where holepunching fails (UDP blocked, symmetric NAT, an office firewall). A relay is a dumb
+// pipe: two clients that name the same room are joined byte for byte. It sees only what hromada already encrypts (with a
 // private hello, not even who the two are); it keeps no state but the rooms waiting for their second client.
 //
 //   client -> relay:  64 hex characters (the room) + "\n"
-//   relay -> both:    "OK\n" once the second client is there; then the pvlink connection as usual (4.0.1: a client
+//   relay -> both:    "OK\n" once the second client is there; then the hromada connection as usual (4.0.1: a client
 //                     starts its handshake only after OK, so nothing waits in the relay and no handshake times out)
 import net from "node:net";
 import { createHash } from "node:crypto";
@@ -16,6 +16,7 @@ import type { PeerInfo } from "./proto.js";
  */
 export function relayRoom(devA: string, devB: string, secret = ""): string {
   const [x, y] = devA < devB ? [devA, devB] : [devB, devA];
+  // the room's name on the wire keeps the name the protocol had ("pvlink-relay"): peers of every version meet
   return createHash("sha256").update(`pvlink-relay\u0000${x}\u0000${y}\u0000${secret}`).digest("hex");
 }
 

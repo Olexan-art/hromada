@@ -5,15 +5,15 @@ nothing in it knows about crawling except the message types it carries.
 
 ## Use
 
-Node 22.15 or later. Dependencies: the `@noble` ciphers, curves and hashes; `hyperswarm` only for `pvlink/hyperswarm`.
+Node 22.15 or later. Dependencies: the `@noble` ciphers, curves and hashes; `hyperswarm` only for `hromada/hyperswarm`.
 
 ```sh
 npm ci && npm run build && npm test
 ```
 
 ```ts
-import { PeerNode } from "pvlink";
-import { ISSUER_PUB, testDevice } from "pvlink/testing"; // a throwaway issuer, for trying it out
+import { PeerNode } from "hromada";
+import { ISSUER_PUB, testDevice } from "hromada/testing"; // a throwaway issuer, for trying it out
 const me = testDevice("me");
 const node = new PeerNode({ self: () => me, issuers: [ISSUER_PUB] });
 node.serve("echo", () => true, (_peer, body) => body); // other nodes can now call(dev, "echo", ...)
@@ -25,7 +25,7 @@ await node.start(); // announces itself on the local network and connects to the
 No keys to make and no credentials to sign: the first device founds a mesh, an invite lets one more in.
 
 ```ts
-import { createMesh, joinMesh } from "pvlink/mesh";
+import { createMesh, joinMesh } from "hromada/mesh";
 const mesh = await createMesh({ dir: "./mesh", name: "laptop" });     // founds the mesh, or opens the one kept there
 const invite = mesh.createInvite({ ttl: "10m" });                     // "pvlink://..." - one device, until it is used
 // on the other computer:
@@ -48,27 +48,26 @@ at once (`slot: "auto"`).
 
 ```sh
 # on the computer with the server
-npx pvlink-mcp init --name gpu-box
-npx pvlink-mcp expose --as files --cmd "python my_mcp_server.py"     # keeps running
-npx pvlink-mcp invite                                               # one line, valid 10 minutes
+npx hromada init --name gpu-box
+npx hromada mcp expose --as files --cmd "python my_mcp_server.py"     # keeps running
+npx hromada invite                                               # one line, valid 10 minutes
 # on the laptop
-npx pvlink-mcp join pvlink://... --name laptop
-# in the AI client's MCP config: command "npx", args ["pvlink-mcp", "bridge", "--server", "files"]
+npx hromada join hromada://... --name laptop
+# in the AI client's MCP config: command "npx", args ["hromada", "mcp", "bridge", "--server", "files"]
 ```
 
 The bridge runs where the client expects the server and carries its stdio over a pvlink stream: no public HTTPS, no open
 port, no tunnel service. Every member may start an exposed server unless `--allow` names who may. In code:
-`exposeMcp(mesh, { as, cmd })` and `bridgeMcp(mesh, { server })` from `pvlink/mcp`.
+`exposeMcp(mesh, { as, cmd })` and `bridgeMcp(mesh, { server })` from `hromada/mcp`.
 
 | Import | What |
 |---|---|
-| `pvlink/mesh` | `createMesh`, `joinMesh`, `createInviteOffline`, `decodeInvite`: invites, names and caps, `callAny` |
-| `pvlink/mcp` | `exposeMcp`, `bridgeMcp`; the `pvlink-mcp` command |
-| `pvlink` | `PeerNode` (the core): messages, `call`/`serve`, files, `fetchFile` from several peers, streams; credentials, `swarmTopic`, `SwarmLink` |
-| `pvlink/crawl` | `LanNode`: the core with GLLmolfar's crawl layer (tasks, pages, a crawl's standby copy) |
-| `pvlink/relay` | `startRelay`, `relayDial`, `relayRoom` |
-| `pvlink/hyperswarm` | `SwarmLink`, `swarmTopic` (needs `hyperswarm`) |
-| `pvlink/testing` | `ISSUER_PUB`, `issue`, `testDevice`, `memoryPair` |
+| `hromada/mesh` | `createMesh`, `joinMesh`, `createInviteOffline`, `decodeInvite`: invites, names and caps, `callAny` |
+| `hromada/mcp` | `exposeMcp`, `bridgeMcp`; the `pvlink-mcp` command |
+| `hromada` | `PeerNode` (the core): messages, `call`/`serve`, files, `fetchFile` from several peers, streams; credentials, `swarmTopic`, `SwarmLink` |
+| `hromada/relay` | `startRelay`, `relayDial`, `relayRoom` |
+| `hromada/hyperswarm` | `SwarmLink`, `swarmTopic` (needs `hyperswarm`) |
+| `hromada/testing` | `ISSUER_PUB`, `issue`, `testDevice`, `memoryPair` |
 
 The wire protocol is in PROTOCOL.md, the threat model and limits in SECURITY.md, changes in CHANGELOG.md. Licence:
 Apache-2.0 (LICENSE, NOTICE).

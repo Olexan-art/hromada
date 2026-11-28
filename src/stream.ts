@@ -1,11 +1,11 @@
-// pvlink 4.0 (st1): binary streams between two peers over their connection - a node opens one of a kind the other
+// 4.0 (st1): binary streams between two peers over their connection - a node opens one of a kind the other
 // accepts, writes bytes, ends it. Data travels as binary frames of type 4 (0x01 | 4 | stream id u32 | data), under the
 // connection's encryption and backpressure; nothing is copied into JSON.
 //
 //   sopen {id, s: kind}   sclose {id}
 import { EventEmitter } from "node:events";
 import type { Conn, Msg } from "./conn.js";
-import { PvlinkError, type PeerInfo } from "./proto.js";
+import { HromadaError, type PeerInfo } from "./proto.js";
 
 /** One side of a stream: `write(data)` (false when the connection is behind: wait for "drain"), `end()`; events "data", "end". */
 export class PvStream extends EventEmitter {
@@ -34,7 +34,7 @@ export class PvStream extends EventEmitter {
     if (!this.held.length && this.endHeld) { this.endHeld = false; this.emit("end"); }
   }
   write(data: Uint8Array): boolean {
-    if (this.ended) throw new PvlinkError("ended", "the stream has ended");
+    if (this.ended) throw new HromadaError("ended", "the stream has ended");
     for (let at = 0; at < data.length; at += 1024 * 1024) this.c.sendBinary(4, head(this.id), data.subarray(at, Math.min(data.length, at + 1024 * 1024)));
     if (!this.c.isBlocked) return true;
     // 4.0.1: one wait for the drain however many writes found the connection behind
@@ -56,13 +56,13 @@ export class Streams {
   private mine(dev: string) { return this.me() < dev ? 1 : 0; }
   private key(dev: string, id: number) { return dev + ((id & 1) === this.mine(dev) ? "|o" : "|i") + id; }
   accept(kind: string, h: (peer: PeerInfo, s: PvStream) => void) {
-    if (!/^[a-z][a-z0-9-]{1,40}$/.test(kind)) throw new PvlinkError("bad_type", `stream kind ${kind}: lower case letters, digits and dashes`);
+    if (!/^[a-z][a-z0-9-]{1,40}$/.test(kind)) throw new HromadaError("bad_type", `stream kind ${kind}: lower case letters, digits and dashes`);
     this.kinds.set(kind, h);
   }
   open(dev: string, kind: string): PvStream {
     const c = this.conn(dev);
-    if (!c) throw new PvlinkError("gone");
-    if (!c.proto.includes("st1")) throw new PvlinkError("unsupported");
+    if (!c) throw new HromadaError("gone");
+    if (!c.proto.includes("st1")) throw new HromadaError("unsupported");
     const id = (this.nextId++ * 2 + this.mine(dev)) >>> 0, k = dev + "|o" + id;
     const s = new PvStream(c, id, kind, () => this.open_.delete(k));
     this.open_.set(k, s);

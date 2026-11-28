@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { LanNode } from "../src/crawl.js";
+import { PeerNode as LanNode } from "../src/index.js";
 import { b64url } from "../src/util.js";
 import { ISSUER_PUB, issue } from "../test/issuer.js";
 

@@ -1,4 +1,4 @@
-// Encoding helpers the protocol needs (the same rules as GLLmolfar's network add-on; test/util.test.ts holds them equal).
+// Encoding helpers the protocol needs.
 
 const B64URL = /[+/=]/g;
 
