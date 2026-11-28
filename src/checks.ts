@@ -22,6 +22,9 @@ export const CORE_CHECKS: Record<string, Check> = {
   fileAck: (m) => isU32(m.id) && isU32(m.i),
   fileEnd: (m) => isU32(m.id),
   fileDone: (m) => isU32(m.id) && typeof m.ok === "boolean",
+  // 3.9: a call and its answer (rpc1)
+  rpc: (m) => isU32(m.id) && typeof m.m === "string" && /^[a-z][a-z0-9-]{1,40}$/.test(m.m as string),
+  rpcr: (m) => isU32(m.id) && typeof m.ok === "boolean" && optStr(m.code, 64),
 };
 /** A message's verdict against a table of checks: "ok", "unknown" (ignored) or "bad" (the connection ends). */
 export function verdictOf(m: unknown, table: Record<string, Check>): "ok" | "unknown" | "bad" {

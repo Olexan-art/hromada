@@ -155,6 +155,7 @@ export class PeerNode {
       if (x.peer && this.byDev.get(x.peer.dev) === x) { this.byDev.delete(x.peer.dev); safely(() => this.o.onPeers?.(this.peers()), undefined); }
       const gone = !!x.peer && !this.byDev.has(x.peer.dev);
       this.files.connEnded(x, gone);
+      if (gone && x.peer) { const pre = x.peer.dev + "|"; for (const [k, w] of this.calls) if (k.startsWith(pre)) { this.calls.delete(k); w(null); } }
       if (gone && x.peer) this.redialLater(x.peer.dev);
       this.connEnded(x, gone);
     };
@@ -172,7 +173,52 @@ export class PeerNode {
     // the shape of every message was checked in Conn; here a callback that throws is caught
     const own = this.handlers.get(m.t);
     if (own) { const peer = c.peer!; safely(() => own.on(peer, m as unknown as Record<string, unknown>, c), undefined); return; }
-    if (m.t.startsWith("file")) this.files.handle(c, m);
+    if (m.t.startsWith("file")) { this.files.handle(c, m); return; }
+    if ((m.t as string) === "rpc") { void this.answer(c, m as unknown as { id: number; m: string; b?: unknown }); return; }
+    if ((m.t as string) === "rpcr") { const r = m as unknown as { id: number; ok: boolean; b?: unknown; code?: string }, k = c.peer!.dev + "|" + r.id, w = this.calls.get(k); if (w) { this.calls.delete(k); w(r); } }
+  }
+
+  // ---------- 3.9: call and serve (rpc1) ----------
+  private methods = new Map<string, { check: (b: unknown) => boolean; fn: (peer: PeerInfo, body: unknown) => unknown }>();
+  private calls = new Map<string, (r: { ok: boolean; b?: unknown; code?: string } | null) => void>();
+  private nextCall = 1;
+  /**
+   * Serves a method: `check` decides whether a request's body fits (one that does not is answered `bad_request`), `fn`
+   * gives the answer (a value or a promise; a throw is answered `failed`). Names: lower case, digits and dashes.
+   */
+  serve(method: string, check: (body: unknown) => boolean, fn: (peer: PeerInfo, body: unknown) => unknown) {
+    if (!/^[a-z][a-z0-9-]{1,40}$/.test(method)) throw new PvlinkError("bad_type", `method ${method}: lower case letters, digits and dashes`);
+    this.methods.set(method, { check, fn });
+  }
+  private async answer(c: Conn, m: { id: number; m: string; b?: unknown }) {
+    const s = this.methods.get(m.m), reply = (r: { ok: boolean; b?: unknown; code?: string }) => c.send({ t: "rpcr", id: m.id, ...r } as unknown as Msg);
+    if (!s) return reply({ ok: false, code: "no_method" });
+    let fits = false; try { fits = s.check(m.b); } catch { fits = false; }
+    if (!fits) return reply({ ok: false, code: "bad_request" });
+    try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch { reply({ ok: false, code: "failed" }); }
+  }
+  /**
+   * Calls a method on a connected peer and resolves with its answer. Rejects with a PvlinkError: `gone` (not connected, or
+   * it went), `unsupported` (a peer before 3.9), `timeout` (30 s by default), `aborted` (the signal), or the peer's own code
+   * (`no_method`, `bad_request`, `failed`).
+   */
+  call(dev: string, method: string, body: unknown = null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+    const c = this.byDev.get(dev);
+    if (!c?.open) return Promise.reject(new PvlinkError("gone"));
+    if (!c.proto.includes("rpc1")) return Promise.reject(new PvlinkError("unsupported"));
+    if (o.signal?.aborted) return Promise.reject(new PvlinkError("aborted"));
+    const id = this.nextCall++ >>> 0, k = dev + "|" + id;
+    return new Promise((resolve, reject) => {
+      const done = (r: { ok: boolean; b?: unknown; code?: string } | null, code?: string) => {
+        clearTimeout(t); o.signal?.removeEventListener("abort", onAbort); this.calls.delete(k);
+        if (r?.ok) resolve(r.b); else reject(new PvlinkError(code ?? r?.code ?? "gone"));
+      };
+      const onAbort = () => done(null, "aborted");
+      const t = setTimeout(() => done(null, "timeout"), o.timeoutMs ?? 30_000);
+      o.signal?.addEventListener("abort", onAbort, { once: true });
+      this.calls.set(k, (r) => done(r));
+      c.send({ t: "rpc", id, m: method, b: body } as unknown as Msg);
+    });
   }
 
   /** 3.2: counts of what this node has done since it started (the open connections included). */

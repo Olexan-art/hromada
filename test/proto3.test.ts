@@ -30,7 +30,7 @@ async function pair(t: any, a: Partial<LanOptions> = {}, b: Partial<LanOptions> 
 
 test("two 3.0 peers agree on every addition; blocks go as binary frames, a third smaller than base64 in JSON", async (t) => {
   const { A, dev, got, wire } = await pair(t);
-  assert.deepEqual(A.protoOf(dev), ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "aead2"].filter((x) => x !== "aead2" || AEAD2));
+  assert.deepEqual(A.protoOf(dev), ["kdf2", "bin1", "rk1", "file1", "hs2", "ph1", "rpc1", "aead2"].filter((x) => x !== "aead2" || AEAD2));
   const blocks = Array.from({ length: 20 }, (_, i) => block(i, 50));
   const payload = blocks.reduce((n, b) => n + b.payload.length, 0);
   const before = wire();

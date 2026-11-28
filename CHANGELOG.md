@@ -3,6 +3,15 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.9.0 - 2026-11-28
+
+- `pvlink/relay`: `startRelay()` joins two clients that name the same room, byte for byte, for networks where holepunching
+  fails; `relayRoom(devA, devB, secret?)` and `relayDial(node, host, port, room)`. The relay sees only ciphertext (with a
+  private hello, not even who the two are); a bad first line, a full relay or a room that waits past 60 s is closed.
+- `call(dev, method, body, { timeoutMs, signal })` and `serve(method, check, fn)` (`rpc1`): a request and its answer; the
+  peer's refusals come back as codes (`no_method`, `bad_request`, `failed`), and `timeout`, `aborted`, `gone`,
+  `unsupported` (a peer before 3.9) without waiting.
+
 ## 3.8.0 - 2026-11-28
 
 From a second outside review:

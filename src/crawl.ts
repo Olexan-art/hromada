@@ -53,7 +53,7 @@ export class LanNode extends PeerNode {
     on<{ id: string; rec: unknown }>("page", (peer, m, c) => { const r = this.running.get(peer.dev + "|" + m.id); if (r && r.conn === c) { r.n++; safely(() => r.onPage(m.rec), undefined); } });
     on<{ id: string; n: number; code?: string }>("end", (peer, m, c) => { const k = peer.dev + "|" + m.id, r = this.running.get(k); if (r && r.conn === c) { this.running.delete(k); safely(() => r.resolve({ n: m.n, code: m.code }), undefined); } });
     on<{ id: string }>("cancel", (peer, m) => { const k = peer.dev + "|" + m.id; this.serving.get(k)?.abort(); this.serving.delete(k); });
-    on<{ task: LanTask }>("task", (peer, m, c) => this.serve(peer, c, m.task));
+    on<{ task: LanTask }>("task", (peer, m, c) => this.serveTask(peer, c, m.task));
   }
 
   private decode(b: Block): unknown[] { const r = this.o.blocks ? this.o.blocks.decode(b) : []; return Array.isArray(r) ? r : []; }
@@ -68,7 +68,7 @@ export class LanNode extends PeerNode {
     if (!recs.length) { c.send({ t: "pagesAck", crawlId, batch, ok: false }); return; }
     this.pages(c.peer!, c, crawlId, batch, recs);
   }
-  private serve(peer: PeerInfo, c: Conn, t: LanTask) {
+  private serveTask(peer: PeerInfo, c: Conn, t: LanTask) {
     const k = peer.dev + "|" + t.id;
     if (!this.o.onTask) return c.send({ t: "end", id: t.id, n: 0, code: "refused" });
     if (this.serving.has(k)) return c.send({ t: "end", id: t.id, n: 0, code: "duplicate" });

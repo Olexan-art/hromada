@@ -5,6 +5,10 @@ Version of this document: the protocol as pvlink 3.8 speaks it. The wire protoco
 
 ## 1. Transports and discovery
 
+**Relay (3.9).** Where neither the local network nor holepunching works, two nodes open TCP to a relay and send 64 hex
+characters - the room, SHA-256 of their two device ids sorted and an optional secret - and a newline; the relay joins
+the two of a room byte for byte, and the pvlink connection runs through it unchanged.
+
 A connection is any ordered, reliable byte stream (`Wire`): a TCP socket on the local network, or a Hyperswarm stream
 (Noise-encrypted by Hyperswarm itself; pvlink adds its own layer on top regardless).
 
@@ -145,6 +149,7 @@ A task is identified by the peer and its id together; a second task with an acti
 | file1 | 3.1 | file transfer |
 | hs2 | 3.5 | session keys from Noise XX, bound to both hellos |
 | ph1 | 3.6.1 | answers a private hello (counted to know when privateHello can be on) |
+| rpc1 | 3.9 | `rpc` {id, m, b} and `rpcr` {id, ok, b?, code?}: a call and its answer |
 | aead2 | 3.7.1 | frames sealed with AES-256-GCM (12-byte nonce: 4 zero bytes, then the counter) instead of XChaCha20-Poly1305 |
 
 An addition is used only when both sides list it. `requireProto` refuses a peer without the listed additions

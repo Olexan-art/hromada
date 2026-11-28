@@ -132,9 +132,9 @@ test("a peer that goes mid-file: the sender hears at once (not after its 30 s ti
   writeFileSync(join(d, "big.bin"), randomBytes(48 * 1024 * 1024));
   // the receiver goes once its part exists and the transfer has begun (by the file, not by the clock: a loaded machine is slow)
   let B!: LanNode;
-  const p = await pair(t, { onFileOffer: () => { const t = setInterval(() => { if (existsSync(join(d, "in.bin.part"))) { clearInterval(t); setTimeout(() => void B.stop(), 50); } }, 10); return join(d, "in.bin"); } });
+  const p = await pair(t, { onFileOffer: () => { const t = setInterval(() => { if (existsSync(join(d, "in.bin.part"))) { clearInterval(t); void B.stop(); } }, 10); return join(d, "in.bin"); } });
   B = p.B; const { A, dev } = p;
-  const t0 = Date.now(), r = await A.sendFile(dev, join(d, "big.bin"), { window: 1, chunk: 64 * 1024 });
+  const t0 = Date.now(), r = await A.sendFile(dev, join(d, "big.bin"), { window: 1, chunk: 16 * 1024 });
   assert.equal(r.ok, false);
   assert.equal(r.code, "gone");
   assert.ok(Date.now() - t0 < 5000, `answered in ${Date.now() - t0} ms`);
