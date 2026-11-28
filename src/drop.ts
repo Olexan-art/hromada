@@ -11,7 +11,7 @@
 // (safeName), and `from` narrows who may send (device ids or credential names).
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { open, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Mesh } from "./mesh.js";
 import { HromadaError, safeName } from "./proto.js";
@@ -64,14 +64,31 @@ export interface DropReceiveOptions {
   onFile?: (e: { name: string; from: string; ok: boolean; code?: string; size: number; chunks: number; reused: number }) => void;
 }
 
-interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>> | null; ready: Promise<void>; done?: Promise<{ ok: boolean; code?: string }> }
+interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }> }
 
-/** Takes files members drop on this device. Returns a function that stops taking them. */
-export function dropReceive(mesh: Mesh, o: DropReceiveOptions): () => void {
+/** A transfer quiet this long (no chunk, no answer) is dropped: its part removed, its slot freed. */
+export const DROP_IDLE_MS = 60_000;
+
+/** Takes files members drop on this device. Returns a function that stops taking them (transfers under way end). */
+export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the idle limit */ idleMs?: number }): () => void {
   const live = new Map<number, Incoming>();
   let nextId = 1, stopped = false;
   const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
   const allowed = (dev: string) => !o.from || o.from.includes(dev) || o.from.includes(credName(dev));
+  const report = (x: Incoming, ok: boolean, code?: string) => o.onFile?.({ name: x.name, from: x.who, ok, ...(code ? { code } : {}), size: x.size, chunks: x.chunks.length, reused: x.reused });
+  /** 5.1: a transfer that will not finish lets go of everything: the slot, the open file, the part. */
+  const abandon = async (x: Incoming, code: string) => {
+    if (live.get(x.id) !== x) return;
+    live.delete(x.id);
+    await x.fh.close().catch(() => {}); await rm(x.part, { force: true }).catch(() => {});
+    report(x, false, code);
+  };
+  // a sender that went quiet, or left the mesh, before it said done
+  const sweep = setInterval(() => {
+    const here = new Set(mesh.node.peers().map((p) => p.dev)), idle = o.idleMs ?? DROP_IDLE_MS;
+    for (const x of live.values()) if (!here.has(x.dev) || Date.now() - x.last > idle) void abandon(x, here.has(x.dev) ? "idle" : "gone");
+  }, Math.min(5000, Math.max(100, (o.idleMs ?? DROP_IDLE_MS) / 4)));
+  sweep.unref?.();
 
   mesh.serve("pvm-drop-offer", (b) => typeof b === "object" && b !== null, async (member, body) => {
     if (stopped || !allowed(member.dev)) throw new HromadaError("refused");
@@ -87,82 +104,96 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions): () => void {
     }
     if (total !== b.size) throw new HromadaError("bad_offer");
     const name = safeName(b.name), path = join(o.into, name), part = path + ".part";
+    // 5.1: one transfer to a file at a time; never through a symbolic link (at the file or at its part)
+    if ([...live.values()].some((x) => x.path === path)) throw new HromadaError("busy");
+    for (const p of [path, part]) { try { if ((await lstat(p)).isSymbolicLink()) throw new HromadaError("bad_path"); } catch (e) { if (e instanceof HromadaError) throw e; } }
     // what this side has already: its earlier copy of the file, cut the same way
     const have = new Map<string, DropChunk>();
     if (existsSync(path)) { try { for (const c of (await dropScan(path)).chunks) have.set(c.sha, c); } catch { /* unreadable: take it all */ } }
     const need = new Set<number>();
     chunks.forEach((c, i) => { if (!have.has(c[1])) need.add(i); });
+    // 5.1: the folder and the part are made here, so a file system error is this call's answer, not a crash later
+    let fh: Incoming["fh"];
+    try { await mkdir(o.into, { recursive: true }); fh = await open(part, "w"); await fh.truncate(total); } catch { throw new HromadaError("io"); }
     const id = nextId++ >>> 0;
-    const x: Incoming = { id, dev: member.dev, who: credName(member.dev) || member.name, name, path, part, size: total, sha256: b.sha256, chunks, offs, need: new Set(need), got: 0, reused: chunks.length - need.size, fh: null, ready: Promise.resolve() };
+    const x: Incoming = { id, dev: member.dev, who: credName(member.dev) || member.name, name, path, part, size: total, sha256: b.sha256, chunks, offs, need: new Set(need), got: 0, reused: chunks.length - need.size, fh, ready: Promise.resolve(true), streamed: false, last: Date.now() };
     if (!need.size) x.done = Promise.resolve({ ok: true }); // nothing to send: no stream comes
-    // the chunks this side has go into the part now, from the earlier copy
-    x.ready = (async () => {
-      const { mkdir } = await import("node:fs/promises");
-      await mkdir(o.into, { recursive: true });
-      x.fh = await open(part, "w");
-      await x.fh.truncate(total);
-      if (x.reused) {
-        const old = await open(path, "r");
-        try {
-          for (let i = 0; i < chunks.length; i++) {
-            if (need.has(i)) continue;
-            const src = have.get(chunks[i]![1])!, buf = Buffer.allocUnsafe(src.len);
-            await old.read(buf, 0, src.len, src.off);
-            await x.fh.write(buf, 0, src.len, offs[i]);
-          }
-        } finally { await old.close(); }
-      }
-    })();
+    // the chunks this side has go into the part now, from the earlier copy; a failure is kept, never thrown at nobody
+    if (x.reused) x.ready = (async () => {
+      const old = await open(path, "r");
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          if (need.has(i)) continue;
+          const src = have.get(chunks[i]![1])!, buf = Buffer.allocUnsafe(src.len);
+          await old.read(buf, 0, src.len, src.off);
+          await x.fh.write(buf, 0, src.len, offs[i]);
+        }
+      } finally { await old.close(); }
+      return true;
+    })().catch(() => false);
     live.set(id, x);
     return { id, need: [...need] };
   });
 
   mesh.node.onStream("pvm-drop", (peer, s: PvStream) => {
-    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing = Promise.resolve();
+    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true);
+    // 5.1: the header line comes within 10 s, or the stream is closed
+    const headTimer = setTimeout(() => { if (!head) s.end(); }, 10_000); headTimer.unref?.();
     s.on("data", (d: Buffer) => {
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       if (!head) {
         const i = buf.indexOf(10); if (i < 0) { if (buf.length > 256) s.end(); return; }
         let id = -1; try { id = Number((JSON.parse(buf.subarray(0, i).toString()) as { drop?: unknown }).drop); } catch { /* below */ }
         const x = live.get(id);
-        if (!x || x.dev !== peer.dev) { s.end(); return; }
-        head = x; buf = buf.subarray(i + 1);
+        // 5.1: the sender's own transfer, and one stream for it
+        if (!x || x.dev !== peer.dev || x.streamed) { s.end(); return; }
+        x.streamed = true; head = x; clearTimeout(headTimer); buf = buf.subarray(i + 1);
       }
       const x = head;
+      x.last = Date.now();
       while (buf.length >= 8) {
         const idx = buf.readUInt32BE(0), len = buf.readUInt32BE(4);
         if (!x.need.has(idx) || len !== x.chunks[idx]![0]) { s.end(); return; }
         if (buf.length < 8 + len) break;
         const data = Buffer.from(buf.subarray(8, 8 + len)); buf = buf.subarray(8 + len);
-        x.need.delete(idx);
         if (createHash("sha256").update(data).digest("hex") !== x.chunks[idx]![1]) { s.end(); return; }
-        writing = writing.then(async () => { await x.ready; await x.fh!.write(data, 0, len, x.offs[idx]); x.got++; });
+        x.need.delete(idx);
+        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } });
       }
     });
-    s.on("end", () => { if (head) head.done = writing.then(() => ({ ok: true })); });
+    s.on("end", () => {
+      clearTimeout(headTimer);
+      if (!head) return;
+      const x = head;
+      x.done = writing.then((ok) => (ok ? { ok: true } : { ok: false, code: "io" }));
+      // 5.1: a stream cut before every chunk came - the transfer will not finish
+      if (x.need.size) setTimeout(() => { if (live.get(x.id) === x && x.need.size) void abandon(x, "cut"); }, 2000).unref?.();
+    });
   });
 
   mesh.serve("pvm-drop-done", (b) => typeof b === "object" && b !== null && Number.isSafeInteger((b as { id?: unknown }).id), async (member, body) => {
     const x = live.get((body as { id: number }).id);
     if (!x || x.dev !== member.dev) throw new HromadaError("refused");
-    live.delete(x.id);
-    const fail = async (code: string) => { await x.fh?.close().catch(() => {}); await rm(x.part, { force: true }); o.onFile?.({ name: x.name, from: x.who, ok: false, code, size: x.size, chunks: x.chunks.length, reused: x.reused }); return { ok: false, code }; };
+    x.last = Date.now();
+    const fail = async (code: string) => { await abandon(x, code); return { ok: false, code }; };
     try {
-      await x.ready;
+      if (!(await x.ready)) return await fail("io");
       for (let t = 0; t < 600 && !x.done; t++) await new Promise((r) => setTimeout(r, 50)); // the stream's last bytes
-      await x.done;
+      const d = await x.done;
+      if (!d?.ok) return await fail(d?.code ?? "missing");
       if (x.need.size) return await fail("missing");
-      await x.fh!.close(); x.fh = null;
+      live.delete(x.id);
+      await x.fh.close();
       const h = createHash("sha256");
-      for await (const d of createReadStream(x.part)) h.update(d as Buffer);
-      if (h.digest("hex") !== x.sha256 || (await stat(x.part)).size !== x.size) return await fail("checksum");
+      for await (const c of createReadStream(x.part)) h.update(c as Buffer);
+      if (h.digest("hex") !== x.sha256 || (await stat(x.part)).size !== x.size) { await rm(x.part, { force: true }); report(x, false, "checksum"); return { ok: false, code: "checksum" }; }
       await rename(x.part, x.path);
-      o.onFile?.({ name: x.name, from: x.who, ok: true, size: x.size, chunks: x.chunks.length, reused: x.reused });
+      report(x, true);
       return { ok: true, reused: x.reused };
-    } catch { return await fail("io"); }
+    } catch { live.set(x.id, x); return await fail("io"); }
   });
 
-  return () => { stopped = true; };
+  return () => { stopped = true; clearInterval(sweep); for (const x of [...live.values()]) void abandon(x, "stopped"); };
 }
 
 // ---------- sending ----------

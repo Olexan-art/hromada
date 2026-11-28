@@ -19,6 +19,13 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 - **hromada relay** `[--port 41819] [--host H]`: a relay in one command, for any server both sides reach.
 - **hromada invite --qr**: the invite as a QR code in the terminal (an encoder of its own - no new dependency -
   checked module for module against another implementation for versions 1-40).
+- Review before the release: in hs3 the initiator takes the key the responder's tag names when it holds it, and the
+  responder tries the initiator's and its own on message 1 (a founder that became the initiator used the mesh's key, which
+  an invite's guest does not hold: about half of the joins failed); invites made by another process are read in when the
+  state file changes (with hideIdentity they were refused). drop: a transfer that goes quiet (60 s), whose sender leaves
+  or whose stream is cut lets go of its slot, its open file and its part (two of them made a member "busy" until a
+  restart); the part is made in the offer, so a file system error is the answer (`io`), never a crash; no symbolic links;
+  one transfer to a name at a time; 10 s for a stream's header; one stream for a transfer.
 - `PeerNode.startDiscovery(port?)` is public (5.0.1 had it in the field check only).
 
 ## 5.0.1 - 2026-11-28

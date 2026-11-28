@@ -75,3 +75,17 @@ test("hs3 in a mesh (hideIdentity): a member joins with its invite's key, connec
   assert.equal(await s.n.connect("127.0.0.1", A.port), null);
   assert.ok(A.node.refused.includes("old_peer") || A.node.refused.includes("bad_psk"));
 });
+
+test("hs3: whichever side the handshake makes the initiator, a guest joins (12 joins), also with an invite made by another process", async (t) => {
+  const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
+  const { createMesh, createInviteOffline, joinMesh } = await import("../src/mesh.js");
+  const d = mkdtempSync(join(tmpdir(), "hr-hs3j-")); t.after(() => rmSync(d, { recursive: true, force: true }));
+  const fast = { discoveryPort: 0, node: { timings: { pingMs: 200, silentMs: 2000 } } };
+  const A = await createMesh({ dir: join(d, "a"), name: "founder", hideIdentity: true, ...fast }); t.after(() => A.stop());
+  for (let i = 0; i < 12; i++) {
+    const inv = i % 3 === 2 ? createInviteOffline({ dir: join(d, "a"), addrs: [`127.0.0.1:${A.port}`] }) : A.createInvite({ addrs: [`127.0.0.1:${A.port}`] });
+    const B = await joinMesh(inv, { dir: join(d, "b" + i), name: "m" + i, ...fast, timeoutMs: 8000 }).catch((e) => { throw new Error(`join ${i} (${i % 3 === 2 ? "offline" : "invite"}): ${e.message}; founder refused: ${A.node.refused.join(",")}`); });
+    assert.ok(await until(() => A.members().some((m) => m.dev === B.dev)), `join ${i} (${i % 3 === 2 ? "offline invite" : "invite"})`);
+    await B.stop();
+  }
+});

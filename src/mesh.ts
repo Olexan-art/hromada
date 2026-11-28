@@ -301,7 +301,7 @@ export class Mesh {
       privateBeacon: true,
       reconnect: true,
       // 5.1 (hideIdentity): hs3 with the mesh's key, and the keys of the invites still open (their guests join with them)
-      ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!))], required: true } } : {}),
+      ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => { this.syncForKeys(); return [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!))]; }, required: true } } : {}),
       ...o.node,
       self: () => this.self,
       issuers: st.issuers.map(fromB64url),
@@ -323,6 +323,18 @@ export class Mesh {
       if (this.slot !== 0 || !this.ownDevs().includes(p.dev)) throw new HromadaError("refused");
       return this.revoke((b as { dev: string }).dev);
     });
+  }
+  /**
+   * 5.1: before a handshake needs the invites' keys, the ones another process wrote (the `hromada invite` command beside a
+   * serving one) are read in when the state file has changed, by the founder's main process.
+   */
+  private keysSyncedAt = -1;
+  private syncForKeys() {
+    if (this.slot !== 0 || !this.st.issuerSeed) return;
+    let at = 0; try { at = statSync(join(this.o.dir, "mesh.json")).mtimeMs; } catch { return; }
+    if (at === this.keysSyncedAt) return; // read again only when the file changed (a stat, not a read, per handshake)
+    this.keysSyncedAt = at;
+    try { this.syncInvites(); } catch { this.keysSyncedAt = -1; /* a half-written file: the next handshake */ }
   }
   /** This device's identities (the main one and the slots). */
   private ownDevs(): string[] { return [devOf(this.st), ...(this.st.slots ?? []).map((s) => devOf(s))]; }

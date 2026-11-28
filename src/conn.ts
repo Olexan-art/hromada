@@ -292,7 +292,7 @@ export class Conn {
 
   private handle(f: Uint8Array) {
     if (!this.gotHello) return this.hello(f);
-    if (!this.proved) return this.noise ? this.noiseStep(f) : this.proof(f);
+    if (!this.proved) return this.pskTry ? this.pskFirst(f) : this.noise ? this.noiseStep(f) : this.proof(f);
     let pt: Uint8Array, m: Msg;
     try { pt = this.unseal(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
@@ -422,14 +422,38 @@ export class Conn {
     // 5.1 (hs3, both said it): Noise XXpsk0 with the key the initiator's tag names - the responder checks the initiator
     // holds it on message 1, before it writes anything about itself; someone without the key learns nothing (a node that
     // requires a key refuses every other private flow: an active prober no longer gets its credential)
-    let key: Uint8Array | null = null;
-    if (this.psk && this.mine.includes("hs3") && this.peerX.includes("hs3")) {
-      key = initiator ? this.psk.mine : typeof h.pk === "string" && h.pk.length <= 64 ? this.psk.lookup(h.pk, ch) : null;
+    // which key: the initiator takes the one the responder's tag names when it holds it (a founder answering an invite's
+    // guest takes the invite's key), else its own; the responder tries the key the initiator's tag names and its own on
+    // message 1, which psk0 authenticates - a key that does not fit fails there, before the responder writes anything
+    const both = !!this.psk && this.mine.includes("hs3") && this.peerX.includes("hs3");
+    if (!both && this.psk?.required) return this.end("old_peer");
+    const seed = ed25519.utils.toMontgomerySecret(this.me.devSeed), pk = typeof h.pk === "string" && h.pk.length <= 64 ? h.pk : "";
+    const prologue = concat(utf8(TAG + (both ? " hs3 private" : " hs2 private")), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
+    if (!both) { this.noise = new NoiseXX(initiator, seed, prologue); if (initiator) this.frame(this.noise.write()); return; }
+    const named = pk ? this.psk!.lookup(pk, ch) : null;
+    if (initiator) {
+      const key = named ?? this.psk!.mine;
       if (!key) return this.end("bad_psk");
-    } else if (this.psk?.required) return this.end("old_peer");
-    const prologue = concat(utf8(TAG + (key ? " hs3 private" : " hs2 private")), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
-    this.noise = new NoiseXX(initiator, ed25519.utils.toMontgomerySecret(this.me.devSeed), prologue, undefined, key ? { at: [0], keys: [key] } : undefined);
-    if (initiator) this.frame(this.noise.write());
+      this.noise = new NoiseXX(true, seed, prologue, undefined, { at: [0], keys: [key] });
+      this.frame(this.noise.write());
+      return;
+    }
+    const candidates = [named, this.psk!.mine].filter((k, i, a): k is Uint8Array => !!k && a.findIndex((x) => x && Buffer.compare(Buffer.from(x), Buffer.from(k)) === 0) === i);
+    if (!candidates.length) return this.end("bad_psk");
+    this.pskTry = { seed, prologue, candidates };
+  }
+  /** 5.1 (hs3, the responder): the keys to try on message 1, until it comes. */
+  private pskTry: { seed: Uint8Array; prologue: Uint8Array; candidates: Uint8Array[] } | null = null;
+  private pskFirst(f: Uint8Array) {
+    const t = this.pskTry!; this.pskTry = null;
+    for (const key of t.candidates) {
+      const n = new NoiseXX(false, t.seed, t.prologue, undefined, { at: [0], keys: [key] });
+      let payload: Uint8Array;
+      try { payload = n.read(f); } catch { continue; }
+      this.noise = n;
+      return this.noiseAfter(n, payload);
+    }
+    return this.end("bad_psk");
   }
   private peerCh: Uint8Array = new Uint8Array(0);
   /** A private flow: the peer's credential, read from a Noise payload; null when it holds, else the refusal. */
@@ -450,6 +474,10 @@ export class Conn {
     const n = this.noise!;
     let payload: Uint8Array;
     try { payload = n.read(f); } catch { return this.end("bad_proof"); }
+    return this.noiseAfter(n, payload);
+  }
+  /** What follows a Noise message read: the checks, this side's answer, and the keys at the end. */
+  private noiseAfter(n: NoiseXX, payload: Uint8Array) {
     // 3.8: message 1 (the initiator's first) carries no payload
     if (!n.initiator && n.reads === 1 && payload.length) return this.end("bad_proof");
     if (this.privateFlow && payload.length) { const code = this.takeCred(payload); if (code) return this.end(code); }
