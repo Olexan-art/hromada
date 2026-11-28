@@ -19,8 +19,10 @@ const home = await createMesh({ dir: "./mesh-laptop", name: "laptop" });       /
 const invite = home.createInvite();                                            // "hromada://..." один пристрій, 10 хвилин
 const gpu = await joinMesh(invite, { dir: "./mesh-gpu", name: "gpu", caps: ["gpu"] }); // на іншому комп'ютері
 // (дві папки, щоб приклад працював як є на одній машині; на двох комп'ютерах кожен зазвичай тримає "./mesh")
-gpu.serve("infer", () => true, (from, body) => runModel(body));
+gpu.serve("infer", () => true, (from, body) => ({ from: from.name, echo: body }));   // тут буде ваша модель
 const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); // найменш зайнятий учасник з GPU; перемикання при збої
+console.log(answer);                                                           // { from: 'laptop', echo: { prompt: 'hi' } }
+await gpu.stop(); await home.stop();
 ```
 
 ## Локальний MCP-сервер з іншого комп'ютера
@@ -112,7 +114,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 103 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 109 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`

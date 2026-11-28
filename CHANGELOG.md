@@ -3,6 +3,19 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.3.3 - unreleased
+
+- **Joins that lost the founder's answer.** The founder marked the invite used while its answer was on the way, and
+  the next heartbeat cut the guest's connection as revoked; on Windows the reset dropped the answer not yet read, the
+  joiner saw `gone` and the invite was spent. Now a guest stays connected for a minute after its enrolment (it can
+  still do nothing but enrol), the same guest asking again with the same key gets the same answer, and `joinMesh`
+  reaches the founder again and asks once more when the connection drops in between.
+- `mesh.json` is renamed into place with retries (5 x 20 ms) on Windows' EPERM, EBUSY and EACCES: the error was
+  swallowed and the state (a revocation list, for one) stayed in memory only.
+- `callAny({ retryOnTimeout: false })`: no second member after a timeout. A call that timed out may still have run, so
+  the default (true, as before) is at least once, not exactly once - pass false for a call that must not run twice.
+- README: the first example runs as it is (a real handler, and both nodes stopped); a test runs it from the README.
+
 ## 5.3.2 - 2026-11-28
 
 - `--repin` replaces the pin in `mcp-pins.json` (it held for the one session, and the next start wanted the old device).

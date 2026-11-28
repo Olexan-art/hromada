@@ -199,13 +199,27 @@ function load(dir: string): MeshState | null {
   if (!isObj(s) || s.v !== 1 || typeof s.mesh !== "string" || typeof s.devSeed !== "string") throw new HromadaError("bad_state", `${f}: not a mesh state`);
   return s as unknown as MeshState;
 }
+/**
+ * 5.3.3: a rename tried again (5 times, 20 ms apart) when Windows answers EPERM, EBUSY or EACCES - another process (an
+ * antivirus, a reader) holding mesh.json for a moment. persist() swallowed the error and the state stayed in memory only.
+ * @internal exported for the tests
+ */
+export function renameRetry(rename: () => void, tries = 5, waitMs = 20) {
+  for (let i = 1; ; i++) {
+    try { rename(); return; } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (i >= tries || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+    }
+  }
+}
 function save(dir: string, s: MeshState) {
   // 5.0: the folder is this user's only (0700) and the file 0600 every time - a leftover .tmp kept the mode it had
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const f = join(dir, "mesh.json"), tmp = f + ".tmp";
   try { unlinkSync(tmp); } catch { /* none */ }
   writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 });
-  renameSync(tmp, f);
+  renameRetry(() => renameSync(tmp, f));
   if (process.platform !== "win32") try { chmodSync(f, 0o600); } catch { /* best effort */ }
 }
 
@@ -294,6 +308,13 @@ export class Mesh {
   private alive = false;
   private quit = new AbortController();
   private used = new Set<string>();
+  /**
+   * 5.3.3: guests enrolled in the last minute, with what they were given. Their connection is not cut by the heartbeat's
+   * revocation check while the answer is still on its way (on Windows the reset dropped an answer not yet read: the joiner
+   * saw "gone" and the invite was spent), and the same guest asking again for the same key gets the same answer.
+   */
+  private enrolled = new Map<string, { dev: string; at: number; answer: Record<string, unknown> }>();
+  private recentlyEnrolled(guest: string) { const e = this.enrolled.get(guest); return !!e && Date.now() - e.at < 60_000; }
   private tick: ReturnType<typeof setInterval> | null = null;
   private self: LanSelf;
 
@@ -317,7 +338,7 @@ export class Mesh {
       restrict: (p) => (p.name === INVITE_NAME ? ["pvm-enroll"] : o.node?.restrict?.(p) ?? null),
       ...(o.discoveryPort !== undefined ? { discoveryPort: o.discoveryPort } : {}),
       listenPort: slot === 0 ? o.port ?? st.port ?? 0 : 0,
-      isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev)) || !!o.node?.isRevoked?.(p),
+      isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev) && !this.recentlyEnrolled(p.dev)) || !!o.node?.isRevoked?.(p),
       onPeers: (ps) => { this.peersChanged(ps); o.node?.onPeers?.(ps); },
     });
     this.node.handle("pvm-ad", (m) => typeof m.n === "string" && Array.isArray(m.c) && Array.isArray(m.k) && (m.rv === undefined || Array.isArray(m.rv)), (p, m) => this.heardAd(p, m));
@@ -467,6 +488,9 @@ export class Mesh {
   }
 
   private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
+    // 5.3.3: the same guest, the same key, within the minute: the answer it may not have received, again
+    const again = p.name === INVITE_NAME ? this.enrolled.get(p.dev) : undefined;
+    if (again && this.recentlyEnrolled(p.dev)) { if (again.dev !== b.dev) throw new HromadaError("refused"); return again.answer; }
     const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
     if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
     // 5.0: a key the mesh knows already (a member, one of its identities, the founder's) is not enrolled again: a leaked invite
@@ -490,7 +514,10 @@ export class Mesh {
     const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed);
     const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
-    return { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
+    const answer = { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
+    for (const [g, e] of this.enrolled) if (Date.now() - e.at >= 60_000) this.enrolled.delete(g);
+    this.enrolled.set(inv.dev, { dev: b.dev, at: Date.now(), answer });
+    return answer;
   }
 
   /**
@@ -693,7 +720,7 @@ export class Mesh {
    * Calls any member that has `cap` (or the name `name`): the least busy first; when it goes, times out or has no such
    * method, the next one. Waits up to `waitMs` (5 s) for such a member to be connected. Rejects `no_peer` when none is.
    */
-  async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+  async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal; /** 5.3.3: try the next member after a timeout (true). A call that timed out may still have run on the member that did not answer in time - at least once, not exactly once: pass false for a call that must not run twice (a payment, a write, a message sent). */ retryOnTimeout?: boolean } = {}): Promise<unknown> {
     const fits = (m: MeshMember) => (sel.cap === undefined || m.caps.includes(sel.cap)) && (sel.name === undefined || m.credName === sel.name || m.dev === sel.name);
     const tried = new Set<string>(), t0 = Date.now(), waitMs = o.waitMs ?? 5000;
     let last: unknown = null;
@@ -710,6 +737,7 @@ export class Mesh {
       try { return await this.counted(m.dev, () => this.node.call(m.dev, method, body, o)); } catch (e) {
         const code = (e as { code?: string }).code;
         if (code !== "gone" && code !== "timeout" && code !== "no_method" && code !== "unsupported") throw e;
+        if (code === "timeout" && o.retryOnTimeout === false) throw e;
         last = e;
       }
     }
@@ -742,14 +770,28 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
   try {
     const deadline = Date.now() + (o.timeoutMs ?? 60_000);
     const here = () => n.peers().some((p) => p.dev === founder);
-    for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
-    if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, deadline - Date.now()));
-    while (!here() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100)); // LAN discovery
+    // the founder at the invite's addresses, through its relay, or on the local network (discovery), within `ms`
+    const reach = async (ms: number) => {
+      const until = Date.now() + ms;
+      for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
+      if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()));
+      while (!here() && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
+    };
+    await reach(deadline - Date.now());
     if (!here()) throw new HromadaError("gone", "the founder could not be reached");
     const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed));
     const extraSeeds = Array.from({ length: MESH_SLOTS - 1 }, () => ed25519.utils.randomSecretKey());
     const asked = memberName(o.name, os.hostname());
-    const r = (await n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 })) as Record<string, unknown>;
+    // 5.3.3: if the connection drops between the request and the answer, reach the founder again and ask again with the
+    // same key - the founder gives the same answer to the same guest and key for a minute
+    const ask = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 });
+    let r: Record<string, unknown>;
+    try { r = (await ask()) as Record<string, unknown>; } catch (e) {
+      if ((e as { code?: string }).code !== "gone") throw e;
+      await reach(Math.min(20_000, Math.max(3000, deadline - Date.now())));
+      if (!here()) throw e;
+      r = (await ask()) as Record<string, unknown>;
+    }
     if (!isObj(r) || typeof r.cred !== "string" || typeof r.csig !== "string" || typeof r.mesh !== "string" || typeof r.secret !== "string") throw new HromadaError("refused", "the founder's answer is not a credential");
     // 5.0: the name the founder gave (it differs when another member had the one asked for); the credential holds it
     const name = typeof r.name === "string" && r.name ? memberName(r.name, asked) : asked;

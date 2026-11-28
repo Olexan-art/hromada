@@ -23,8 +23,10 @@ const home = await createMesh({ dir: "./mesh-laptop", name: "laptop" });       /
 const invite = home.createInvite();                                            // "hromada://..." one device, 10 minutes
 const gpu = await joinMesh(invite, { dir: "./mesh-gpu", name: "gpu", caps: ["gpu"] }); // on the other computer
 // (two folders, so this runs as it is on one machine; on two computers each usually keeps "./mesh")
-gpu.serve("infer", () => true, (from, body) => runModel(body));
+gpu.serve("infer", () => true, (from, body) => ({ from: from.name, echo: body }));   // your model goes here
 const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); // the least busy GPU member; failover
+console.log(answer);                                                           // { from: 'laptop', echo: { prompt: 'hi' } }
+await gpu.stop(); await home.stop();
 ```
 
 ## Use a local MCP server from another computer
@@ -113,7 +115,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 103 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 109 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only
