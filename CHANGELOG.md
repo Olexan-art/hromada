@@ -3,6 +3,18 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.4.1 - 2026-11-29
+
+- **`joinMesh({ timeoutMs })` bounds the whole join.** Each address got 10 s and the handshake its own limit, and the
+  enrolment call 15 s, whatever was left: with `timeoutMs: 50` a join through a first address that took TCP and said
+  nothing succeeded after 10 s. Every step now gets what is left (an address 10 s at most, the handshake included);
+  past it the join fails. `node.connect(host, port, timeoutMs)` takes the same limit.
+- `call()` with a body JSON cannot hold (a BigInt, a cycle) rejects at once and leaves no timer or entry waiting.
+- `limits.maxConcurrentCalls` (64): rpc handlers one peer may have running at once; past it a call is answered `busy`.
+  A member could start any number of slow handlers.
+- With `rk1` the key changes before the frame that would take it past its volume, the frame's own size counted (a
+  fixed 1 MiB margin let a larger frame cross it).
+
 ## 5.4.0 - 2026-11-29
 
 - **A join that lost the founder's answer comes back under `hideIdentity` and through a relay too.** The founder keeps

@@ -786,8 +786,9 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     // the founder at the invite's addresses, through its relay, or on the local network (discovery), within `ms`
     const reach = async (ms: number) => {
       const until = Date.now() + ms;
-      for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
-      if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()), x.relay.token ? { token: x.relay.token } : {});
+      // 5.4.1: each address gets what is left of the budget (10 s at most), the handshake included
+      for (const a of x.addrs) { if (here() || Date.now() >= until) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1)), Math.min(10_000, until - Date.now())); }
+      if (!here() && x.relay && Date.now() < until) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()), x.relay.token ? { token: x.relay.token } : {});
       while (!here() && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
     };
     await reach(deadline - Date.now());
@@ -797,11 +798,13 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     const asked = memberName(o.name, os.hostname());
     // 5.4: if the connection drops between the request and the answer, reach the founder again and ask again with the
     // same key - the founder gives the same answer to the same guest and key for a minute
-    const ask = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 });
+    // 5.4.1: within what is left of timeoutMs (15 s at most)
+    const left = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new HromadaError("timeout", "joining took longer than timeoutMs"); return ms; };
+    const ask = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: Math.min(15_000, left()) });
     let r: Record<string, unknown>;
     try { r = (await ask()) as Record<string, unknown>; } catch (e) {
       if ((e as { code?: string }).code !== "gone") throw e;
-      await reach(Math.min(20_000, Math.max(3000, deadline - Date.now())));
+      await reach(Math.min(20_000, left()));
       if (!here()) throw e;
       r = (await ask()) as Record<string, unknown>;
     }

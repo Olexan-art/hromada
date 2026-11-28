@@ -71,7 +71,7 @@ export class Conn {
   /** 4.0: a binary frame of a service: 0x01 | type | head | data. */
   sendBinary(type: number, head: Uint8Array, data: Uint8Array) {
     if (!this.sendKey || this.ended) return;
-    this.rekeyIfDue();
+    this.rekeyIfDue(2 + head.length + data.length);
     const h = new Uint8Array(2 + head.length); h[0] = 0x01; h[1] = type; h.set(head, 2);
     this.sealParts([h, data]);
   }
@@ -87,7 +87,7 @@ export class Conn {
     if (!this.outLater) { this.outLater = true; setImmediate(() => this.flushOut()); }
   }
   private sealChunk(id: number, index: number, data: Uint8Array) {
-    this.rekeyIfDue();
+    this.rekeyIfDue(10 + data.length);
     const head = new Uint8Array(10), v = new DataView(head.buffer);
     head[0] = 0x01; head[1] = 2; v.setUint32(2, id >>> 0); v.setUint32(6, index >>> 0);
     this.sealParts([head, data]);
@@ -191,6 +191,8 @@ export class Conn {
    * cannot change it, so the connection ends ("key_limit") instead of going on under one AES-GCM key. Tests lower it.
    */
   static KEY_VOLUME = 16 * 1024 ** 3;
+  /** 5.4.1: room left under the old key for the "rk" message itself. */
+  static readonly REKEY_ROOM = 64;
   /** 3.0: resolves when the socket has taken what was written (backpressure); at once when it is not behind. */
   get isBlocked() { return this.blocked; }
   drained(): Promise<void> { return this.blocked && !this.ended ? new Promise((r) => this.waiters.push(r)) : Promise.resolve(); }
@@ -198,8 +200,9 @@ export class Conn {
 
   send(m: Msg) {
     if (!this.sendKey || this.ended) return;
-    this.rekeyIfDue();
-    this.seal(utf8(JSON.stringify(m)));
+    const pt = utf8(JSON.stringify(m)); // 5.4.1: made first - a body JSON cannot hold throws before anything changes
+    this.rekeyIfDue(pt.length);
+    this.seal(pt);
   }
   private seal(pt: Uint8Array) { this.sealParts([pt]); }
   /** The plaintext as parts (a small head and a large body): with aead2 each is encrypted and written as it is. */
@@ -231,16 +234,17 @@ export class Conn {
   /** A packed block as a binary frame: 0x01 | type 1 | tag u32 | seq u32 | codec u8 | payload (only to a bin1 peer; a layer names what tag and seq mean). */
   sendBin(tag: number, seq: number, b: Block) {
     if (!this.sendKey || this.ended) return;
-    this.rekeyIfDue();
+    this.rekeyIfDue(11 + b.payload.length);
     const head = new Uint8Array(11), v = new DataView(head.buffer);
     head[0] = 0x01; head[1] = 1; v.setUint32(2, tag >>> 0); v.setUint32(6, seq >>> 0); head[10] = b.codec & 0xff;
     this.sealParts([head, b.payload]);
   }
   /** rk1: after REKEY_FRAMES frames or REKEY_MS, "rk" goes under the old key and the next frames under a key derived from it. */
-  private rekeyIfDue() {
+  /** 5.4.1: `next` - the size of the frame about to be sealed: the key changes before that frame would take it past its volume. */
+  private rekeyIfDue(next = 0) {
     if (!this.ready || !this.proto.includes("rk1")) return;
     // 3.8: also after 16 GiB under one key (AES-GCM's safe volume is far above it; at 500 MB/s five minutes is 150 GB)
-    if (this.sendN < this.tm.rekeyFrames && performance.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey < Conn.KEY_VOLUME - 1024 * 1024) return;
+    if (this.sendN < this.tm.rekeyFrames && performance.now() - this.sendKeyAt < this.tm.rekeyMs && this.sentUnderKey + next + Conn.REKEY_ROOM < Conn.KEY_VOLUME) return;
     this.seal(utf8(JSON.stringify({ t: "rk" })));
     this.stat.rekeys++;
     const old = this.sendKey!;

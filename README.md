@@ -117,7 +117,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 124 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 128 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only

@@ -136,16 +136,20 @@ export class PeerNode {
   }
 
   /** Connects to a computer by address (discovery and tests): resolves with the peer once both sides have proved themselves. */
-  connect(host: string, port: number): Promise<PeerInfo | null> {
+  connect(host: string, port: number, /** 5.4.1: the whole dial, the handshake included, at most this long (else 10 s to connect, then the handshake's own limit) */ timeoutMs?: number): Promise<PeerInfo | null> {
     return new Promise((resolve) => {
       if (this.stopped) return resolve(null);
       let s: net.Socket;
       try { s = net.connect({ host, port }); } catch { return resolve(null); }
       // 3.7: a dial that hangs gives up after 10 s
-      const t = setTimeout(() => { s.destroy(); resolve(null); }, 10_000);
+      const t = setTimeout(() => { s.destroy(); resolve(null); }, timeoutMs ?? 10_000);
       s.once("error", () => { clearTimeout(t); resolve(null); });
       s.once("connect", () => {
-        clearTimeout(t); const c = this.adopt(s, isLocalAddress(host), "", "direct"); if (!c) return resolve(null); const ready = c.onReady; c.onReady = (x) => { ready(x); if (x.peer && this.o.reconnect && this.alive) this.remember(x.peer.dev, host, port); resolve(x.peer); }; const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); resolve(null); }; });
+        if (timeoutMs === undefined) clearTimeout(t); // with a limit, it holds through the handshake (a socket that takes TCP and says nothing)
+        const c = this.adopt(s, isLocalAddress(host), "", "direct"); if (!c) { clearTimeout(t); return resolve(null); }
+        const ready = c.onReady; c.onReady = (x) => { ready(x); clearTimeout(t); if (x.peer && this.o.reconnect && this.alive) this.remember(x.peer.dev, host, port); resolve(x.peer); };
+        const end = c.onEnd; c.onEnd = (x, code) => { end(x, code); clearTimeout(t); resolve(null); };
+      });
     });
   }
 
@@ -278,13 +282,20 @@ export class PeerNode {
     if (!/^[a-z][a-z0-9-]{1,40}$/.test(method)) throw new HromadaError("bad_type", `method ${method}: lower case letters, digits and dashes`);
     this.methods.set(method, { check, fn });
   }
+  /** 5.4.1: handlers running for each peer now (see LanLimits.maxConcurrentCalls). */
+  private running = new Map<string, number>();
   private async answer(c: Conn, m: { id: number; m: string; b?: unknown }) {
     const s = this.methods.get(m.m), reply = (r: { ok: boolean; b?: unknown; code?: string }) => c.send({ t: "rpcr", id: m.id, ...r } as unknown as Msg);
     if (!s) return reply({ ok: false, code: "no_method" });
     let fits = false; try { fits = s.check(m.b); } catch { fits = false; }
     if (!fits) return reply({ ok: false, code: "bad_request" });
+    // 5.4.1: one peer cannot start more than maxConcurrentCalls handlers at once (64): past it the answer is "busy"
+    const dev = c.peer!.dev, now = this.running.get(dev) ?? 0;
+    if (now >= (this.o.limits?.maxConcurrentCalls ?? 64)) return reply({ ok: false, code: "busy" });
+    this.running.set(dev, now + 1);
     // 5.0: a HromadaError's code goes back as it is (refused, busy...); anything else thrown is "failed" (no message leaks)
     try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch (e) { reply({ ok: false, code: e instanceof HromadaError && /^[a-z_]{1,32}$/.test(e.code) ? e.code : "failed" }); }
+    finally { const n = (this.running.get(dev) ?? 1) - 1; if (n > 0) this.running.set(dev, n); else this.running.delete(dev); }
   }
   /**
    * Calls a method on a connected peer and resolves with its answer. Rejects with a HromadaError: `gone` (not connected, or
@@ -306,7 +317,11 @@ export class PeerNode {
       const t = setTimeout(() => done(null, "timeout"), o.timeoutMs ?? 30_000);
       o.signal?.addEventListener("abort", onAbort, { once: true });
       this.calls.set(k, (r) => done(r)); this.callOn.set(k, c);
-      c.send({ t: "rpc", id, m: method, b: body } as unknown as Msg);
+      // 5.4.1: a body JSON cannot hold (a BigInt, a cycle) throws here: its timer and entries go now, not at the timeout
+      try { c.send({ t: "rpc", id, m: method, b: body } as unknown as Msg); } catch (e) {
+        clearTimeout(t); o.signal?.removeEventListener("abort", onAbort); this.calls.delete(k); this.callOn.delete(k);
+        reject(e);
+      }
     });
   }
 

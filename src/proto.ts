@@ -64,6 +64,8 @@ export interface LanLimits {
   burst?: number;
   /** the largest frame after the handshake, in bytes (16 MiB) */
   maxFrame?: number;
+  /** 5.4.1: rpc handlers one peer may have running at once (64); past it a call is answered `busy` */
+  maxConcurrentCalls?: number;
 }
 /** 3.2: a node's own timings (tests shorten them; two nodes in one process no longer share them). */
 export interface LanTimings { pingMs?: number; silentMs?: number; rekeyFrames?: number; rekeyMs?: number }
