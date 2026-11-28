@@ -78,7 +78,8 @@ export class PeerNode {
   async start(): Promise<void> {
     this.alive = true;
     this.server = net.createServer((s) => this.adopt(s, true, s.remoteAddress ?? ""));
-    await new Promise<void>((r) => this.server!.listen(0, () => r()));
+    const srv = this.server, want = this.o.listenPort ?? 0;
+    await new Promise<void>((r) => { const busy = () => srv.listen(0, () => r()); srv.once("error", busy); srv.listen(want, () => { srv.off("error", busy); r(); }); });
     this.port = (this.server.address() as net.AddressInfo).port;
     const dport = this.o.discoveryPort ?? LAN_DISCOVERY_PORT;
     if (dport) {
@@ -155,7 +156,9 @@ export class PeerNode {
         // 3.7: two connections to one peer (both dialled at once): both sides keep the one with the smaller tie key, so
         // they never each close a different one and lose both
         if (old.tieKey <= x.tieKey) return x.end("duplicate");
-        this.byDev.delete(dev); old.end("duplicate");
+        // 4.3: the new one takes its place before the old one ends - ended first, the peer looked gone for a moment: its
+        // calls were rejected `gone`, onPeers said it had left, and a reconnecting node dialled again (one more duplicate)
+        this.byDev.set(dev, x); old.end("duplicate");
       }
       this.byDev.set(dev, x);
       if (x.proto.includes("kdf2")) this.opened.current++; else this.opened.legacy++;
@@ -179,7 +182,9 @@ export class PeerNode {
       const gone = !!x.peer && !this.byDev.has(x.peer.dev);
       this.files.connEnded(x, gone);
       this.swarm.connEnded(x); this.streams.connEnded(x);
-      if (gone && x.peer) { const pre = x.peer.dev + "|"; for (const [k, w] of this.calls) if (k.startsWith(pre)) { this.calls.delete(k); w(null); } }
+      // 4.3: the calls that went over this connection (not only when the peer is gone: one that replaced a duplicate never
+      // carries their answers, and they waited out their timeout)
+      for (const [k, cx] of this.callOn) if (cx === x) { this.callOn.delete(k); const w = this.calls.get(k); if (w) { this.calls.delete(k); w(null); } }
       if (gone && x.peer) this.redialLater(x.peer.dev);
       this.connEnded(x, gone);
     };
@@ -206,6 +211,7 @@ export class PeerNode {
   // ---------- 3.9: call and serve (rpc1) ----------
   private methods = new Map<string, { check: (b: unknown) => boolean; fn: (peer: PeerInfo, body: unknown) => unknown }>();
   private calls = new Map<string, (r: { ok: boolean; b?: unknown; code?: string } | null) => void>();
+  private callOn = new Map<string, Conn>();
   private nextCall = 1;
   /**
    * Serves a method: `check` decides whether a request's body fits (one that does not is answered `bad_request`), `fn`
@@ -235,13 +241,13 @@ export class PeerNode {
     const id = this.nextCall++ >>> 0, k = dev + "|" + id;
     return new Promise((resolve, reject) => {
       const done = (r: { ok: boolean; b?: unknown; code?: string } | null, code?: string) => {
-        clearTimeout(t); o.signal?.removeEventListener("abort", onAbort); this.calls.delete(k);
+        clearTimeout(t); o.signal?.removeEventListener("abort", onAbort); this.calls.delete(k); this.callOn.delete(k);
         if (r?.ok) resolve(r.b); else reject(new PvlinkError(code ?? r?.code ?? "gone"));
       };
       const onAbort = () => done(null, "aborted");
       const t = setTimeout(() => done(null, "timeout"), o.timeoutMs ?? 30_000);
       o.signal?.addEventListener("abort", onAbort, { once: true });
-      this.calls.set(k, (r) => done(r));
+      this.calls.set(k, (r) => done(r)); this.callOn.set(k, c);
       c.send({ t: "rpc", id, m: method, b: body } as unknown as Msg);
     });
   }

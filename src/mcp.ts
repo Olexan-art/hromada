@@ -1,0 +1,142 @@
+// pvlink/mcp (4.3): a local MCP server on one computer, used from an AI client on another - no public HTTPS, no open port,
+// no tunnel service. The server's computer runs it as it would locally (stdio) and exposes it to its mesh; the client's
+// computer runs a bridge in its place, and the bridge carries the stdio bytes over a pvlink stream (Noise XX, AES-256-GCM).
+//
+//   exposeMcp(mesh, { as: "files", cmd: "python my_mcp_server.py" })     // on the computer with the server
+//   bridgeMcp(mesh, { server: "files" })                                // the AI client starts this instead of the server
+//
+// A stream opens with one line, {"mcp":"<name>"}, and carries the bytes as they are after it: MCP's stdio transport is
+// newline-delimited JSON-RPC, and nothing here reads it. Every member of the mesh may start an exposed server; `allow`
+// narrows that to some members.
+import { spawn, type ChildProcess } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+import type { Mesh, MeshMember } from "./mesh.js";
+import { PvlinkError } from "./proto.js";
+import type { PvStream } from "./stream.js";
+
+export const MCP_KIND = "pvm-mcp";
+const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
+
+export interface ExposeOptions {
+  /** The name members ask for (cap `mcp:<as>`). */
+  as: string;
+  /** The command that starts the server (run through the shell, as a client's config would), or `args` with it. */
+  cmd: string;
+  args?: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Members that may start it (device ids or names); default: every member. */
+  allow?: string[];
+  /** Sessions at once (8): one more is closed at once. */
+  maxSessions?: number;
+  /** A session started or ended (for a log; stderr of the server goes to `stderr`). */
+  onSession?: (e: { member: string; event: "start" | "end" | "refused"; code?: number | null }) => void;
+  stderr?: Writable;
+}
+
+/**
+ * Reads a stream's first line (the header) and calls `then` with it and the rest - in the same turn, not a promise: the
+ * frames after the header can come in the same read, and their "data" would be gone before an awaiting caller listened.
+ */
+function header(s: PvStream, then: (v: { head: Record<string, unknown>; rest: Buffer } | null) => void, max = 1024) {
+  {
+    let got = Buffer.alloc(0);
+    const done = (v: { head: Record<string, unknown>; rest: Buffer } | null) => { s.off("data", on); s.off("end", end); then(v); };
+    const end = () => done(null);
+    const on = (d: Buffer) => {
+      got = Buffer.concat([got, d]);
+      const i = got.indexOf(10);
+      if (i < 0) { if (got.length > max) done(null); return; }
+      try { const h: unknown = JSON.parse(got.subarray(0, i).toString("utf8")); done(h && typeof h === "object" ? { head: h as Record<string, unknown>, rest: got.subarray(i + 1) } : null); } catch { done(null); }
+    };
+    s.on("data", on); s.on("end", end);
+  }
+}
+
+/** Pipes a readable into a stream with backpressure (paused while the connection is behind). */
+function into(r: Readable, s: PvStream) {
+  r.on("data", (d: Buffer) => { if (s.ended) return; if (!s.write(d)) { r.pause(); s.once("drain", () => r.resume()); } });
+}
+
+/**
+ * Exposes a local stdio MCP server to the mesh: each stream that asks for it starts one process, piped both ways, ended
+ * with the stream. Returns a function that stops exposing it (running sessions are ended).
+ */
+export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
+  if (!NAME.test(o.as)) throw new PvlinkError("bad_name", `${o.as}: letters, digits, dot, dash, underscore`);
+  const servers = exposed.get(mesh) ?? new Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>();
+  if (!exposed.has(mesh)) {
+    exposed.set(mesh, servers);
+    mesh.node.onStream(MCP_KIND, (peer, s) => header(s, (h) => session(mesh, servers, peer.dev, s, h)));
+  }
+  if (servers.has(o.as)) throw new PvlinkError("taken", `${o.as} is exposed already`);
+  servers.set(o.as, { o, live: new Set() });
+  mesh.advertise({ caps: [...new Set([...mesh.caps, "mcp:" + o.as])] });
+  return () => {
+    const x = servers.get(o.as); servers.delete(o.as);
+    for (const c of x?.live ?? []) c.kill();
+    mesh.advertise({ caps: mesh.caps.filter((c) => c !== "mcp:" + o.as) });
+  };
+}
+const exposed = new WeakMap<Mesh, Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>>();
+
+function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>, dev: string, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
+  const name = typeof h?.head.mcp === "string" ? h.head.mcp : "", x = servers.get(name);
+  const member: MeshMember | undefined = mesh.members().find((m) => m.dev === dev);
+  const who = member?.name || dev.slice(0, 8);
+  if (!h || !x || s.ended) { if (!s.ended) s.end(); return; }
+  const o = x.o;
+  if ((o.allow && !o.allow.includes(dev) && !(member && o.allow.includes(member.name))) || x.live.size >= (o.maxSessions ?? 8)) {
+    o.onSession?.({ member: who, event: "refused" }); s.end(); return;
+  }
+  const child = o.args ? spawn(o.cmd, o.args, { cwd: o.cwd, env: o.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] })
+    : spawn(o.cmd, { cwd: o.cwd, env: o.env ?? process.env, shell: true, stdio: ["pipe", "pipe", "pipe"] });
+  x.live.add(child);
+  o.onSession?.({ member: who, event: "start" });
+  child.stdin!.on("error", () => {});
+  if (h.rest.length) child.stdin!.write(h.rest);
+  s.on("data", (d: Buffer) => child.stdin!.write(d));
+  s.on("end", () => { child.stdin!.end(); setTimeout(() => child.kill(), 2000).unref(); });
+  into(child.stdout!, s);
+  child.stderr!.on("data", (d: Buffer) => o.stderr?.write(d));
+  const done = (code: number | null) => { if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
+  child.on("exit", (code) => done(code));
+  child.on("error", () => done(null));
+}
+
+export interface BridgeOptions {
+  /** The exposed server's name. */
+  server: string;
+  /** A member to use (device id or name); default: any that exposes `server`, the least busy. */
+  peer?: string;
+  /** How long to wait for such a member (30 s). */
+  waitMs?: number;
+  stdin?: Readable;
+  stdout?: Writable;
+}
+
+/**
+ * Runs in an AI client's place of the server: what the client writes goes to the exposed server, what it answers comes
+ * back. Resolves when the session ends (the server exits, the member goes, or the client closes its side); rejects
+ * `no_peer` when no member exposes it in time.
+ */
+export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "ended" | "closed" }> {
+  if (!NAME.test(o.server)) throw new PvlinkError("bad_name", `${o.server}: letters, digits, dot, dash, underscore`);
+  const input = o.stdin ?? process.stdin, output = o.stdout ?? process.stdout;
+  input.pause(); // what the client writes before the stream is open waits here
+  const t0 = Date.now(), waitMs = o.waitMs ?? 30_000, cap = "mcp:" + o.server;
+  const pick = () => mesh.members().filter((m) => m.caps.includes(cap) && (!o.peer || m.dev === o.peer || m.name === o.peer))[0];
+  let m = pick();
+  while (!m && Date.now() - t0 < waitMs) { await new Promise((r) => setTimeout(r, 100)); m = pick(); }
+  if (!m) throw new PvlinkError("no_peer", `no member exposes ${o.server}`);
+  const s = mesh.node.openStream(m.dev, MCP_KIND);
+  s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
+  return new Promise((resolve) => {
+    let closed = false;
+    s.on("data", (d: Buffer) => output.write(d));
+    s.on("end", () => { input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
+    input.on("end", () => { closed = true; if (!s.ended) s.end(); });
+    into(input, s);
+    input.resume();
+  });
+}

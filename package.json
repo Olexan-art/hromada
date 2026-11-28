@@ -1,6 +1,6 @@
 {
   "name": "@gllmolfar/pvlink",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "private": true,
   "type": "module",
   "description": "Peers find each other on the local network and on a public DHT, prove who they are with issuer-signed device credentials, and talk over an encrypted channel. No server of ours.",
@@ -33,6 +33,14 @@
     "./crawl": {
       "types": "./dist/crawl.d.ts",
       "import": "./dist/crawl.js"
+    },
+    "./mesh": {
+      "types": "./dist/mesh.d.ts",
+      "import": "./dist/mesh.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
     }
   },
   "files": [
@@ -74,5 +82,8 @@
     "hyperswarm": "4.17.2",
     "tsx": "4.20.6",
     "typescript": "7.0.2"
+  },
+  "bin": {
+    "pvlink-mcp": "./dist/mcpcli.js"
   }
 }

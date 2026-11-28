@@ -3,6 +3,23 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 4.3.0 - 2026-11-28
+
+- `pvlink/mesh`: a mesh in three lines - `createMesh` founds one (or opens the one kept in a folder), `createInvite` gives
+  one short string (a one-time guest identity, 264 characters), `joinMesh(invite)` gets a credential for a key made on
+  that device. Members by name and by caps: `advertise`, `members()`, `call(name)`, `callAny({ cap })` (the least busy;
+  the next one when one goes, times out or lacks the method). Local network, the founder's addresses, a relay (rooms by
+  device ids and the mesh's secret) and the DHT (a private topic); addresses never pass between members. `revoke`
+  (members drop the device too), eight identities a device for processes open at once, invites made by another process.
+- `pvlink/mcp` and the `pvlink-mcp` command: a local stdio MCP server exposed to the mesh and used from another computer
+  through a bridge, with no open port and no tunnel service.
+- Fixed: a connection that replaced a duplicate took its place only after the old one had ended, so for that moment the
+  peer looked gone - a layer was told so (`connEnded(c, true)`), file transfers to it ended, and a reconnecting node
+  dialled once more (one more duplicate). A call is now bound to the connection it went over and ends with it.
+- Fixed: a stream's bytes that came before anybody listened to "data" were lost (a handler that awaited something
+  first); they are held, up to 16 MB, and "end" comes after them.
+- `listenPort`: the port to listen on (a busy one falls back to any). `relayDial(..., { signal })` gives up its wait.
+
 ## 4.2.0 - 2026-11-28
 
 - The receive queue keeps an index of its first unread chunk instead of `shift()`, which copied the whole queue for every

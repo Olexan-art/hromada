@@ -20,8 +20,50 @@ node.serve("echo", () => true, (_peer, body) => body); // other nodes can now ca
 await node.start(); // announces itself on the local network and connects to the nodes it hears
 ```
 
+### A mesh in three lines (4.3)
+
+No keys to make and no credentials to sign: the first device founds a mesh, an invite lets one more in.
+
+```ts
+import { createMesh, joinMesh } from "pvlink/mesh";
+const mesh = await createMesh({ dir: "./mesh", name: "laptop" });     // founds the mesh, or opens the one kept there
+const invite = mesh.createInvite({ ttl: "10m" });                     // "pvlink://..." - one device, until it is used
+// on the other computer:
+const box = await joinMesh(invite, { dir: "./mesh", name: "gpu-box", caps: ["gpu", "ollama"] });
+box.serve("infer", () => true, (from, body) => run(body));
+// anywhere in the mesh: the least busy member with the cap; the next one if it goes or times out
+const answer = await mesh.callAny({ cap: "gpu" }, "infer", { prompt });
+```
+
+The invite carries a one-time guest identity whose credential lives as long as the invite; the guest connects to the
+founder (at the addresses in the invite, on the local network, or through a relay) over the usual handshake, asks for a
+credential for a key it made itself, and keeps it in `dir`. A used or expired invite is refused, and a guest identity
+can do nothing but ask. Members find each other on the local network, at the founder's addresses, through an optional
+relay (`relay: { host, port }`: both sides wait in a room named by their device ids and the mesh's secret) and on the
+public DHT (`dht: true`, a private topic). Addresses are never passed between members. The founder can `revoke(dev)`;
+every member it meets drops that device too. A device holds eight identities, so processes of one computer can be open
+at once (`slot: "auto"`).
+
+### A local MCP server, used from another computer (4.3)
+
+```sh
+# on the computer with the server
+npx pvlink-mcp init --name gpu-box
+npx pvlink-mcp expose --as files --cmd "python my_mcp_server.py"     # keeps running
+npx pvlink-mcp invite                                               # one line, valid 10 minutes
+# on the laptop
+npx pvlink-mcp join pvlink://... --name laptop
+# in the AI client's MCP config: command "npx", args ["pvlink-mcp", "bridge", "--server", "files"]
+```
+
+The bridge runs where the client expects the server and carries its stdio over a pvlink stream: no public HTTPS, no open
+port, no tunnel service. Every member may start an exposed server unless `--allow` names who may. In code:
+`exposeMcp(mesh, { as, cmd })` and `bridgeMcp(mesh, { server })` from `pvlink/mcp`.
+
 | Import | What |
 |---|---|
+| `pvlink/mesh` | `createMesh`, `joinMesh`, `createInviteOffline`, `decodeInvite`: invites, names and caps, `callAny` |
+| `pvlink/mcp` | `exposeMcp`, `bridgeMcp`; the `pvlink-mcp` command |
 | `pvlink` | `PeerNode` (the core): messages, `call`/`serve`, files, `fetchFile` from several peers, streams; credentials, `swarmTopic`, `SwarmLink` |
 | `pvlink/crawl` | `LanNode`: the core with GLLmolfar's crawl layer (tasks, pages, a crawl's standby copy) |
 | `pvlink/relay` | `startRelay`, `relayDial`, `relayRoom` |

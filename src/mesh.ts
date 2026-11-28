@@ -1,0 +1,542 @@
+// pvlink/mesh (4.3): a mesh in three lines - no keys to make, no credentials to sign by hand.
+//
+//   const mesh = await createMesh({ dir: "./mesh-a", name: "laptop" });       // the first device founds the mesh
+//   const invite = mesh.createInvite({ ttl: "10m" });                         // one short string (or a QR code)
+//   const other = await joinMesh(invite, { dir: "./mesh-b", name: "gpu-box" });  // on the other computer
+//
+// The founding device holds the mesh's issuer key; an invite carries a one-time guest identity with a credential that
+// lives as long as the invite. The guest connects over the usual handshake (Noise XX), asks for a credential of its own
+// for a key it made itself, and from then on is a member like any other. A used or expired invite is refused, and a
+// guest identity may do nothing but ask for that credential.
+//
+// Members find each other on the local network (discovery), at the founder's addresses from the invite, through an
+// optional relay (both sides wait in a room named by their two device ids and the mesh's secret), and optionally on the
+// public DHT (a private topic). Addresses are never passed between members.
+//
+// Members are addressed by name and by what they can do: `advertise({ caps: ["gpu"] })`, then `callAny({ cap: "gpu" },
+// "infer", body)` - the least busy member with that cap is called, and the next one if it goes or times out.
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { isObj } from "./checks.js";
+import { devOf } from "./cred.js";
+import { PeerNode } from "./node.js";
+import { PvlinkError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
+import { relayDial, relayRoom } from "./relay.js";
+import type { SwarmOptions } from "./swarm.js";
+import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
+
+const INVITE_NAME = "~invite";
+const PREFIX = "pvlink://";
+const ZERO_KEM = b64url(new Uint8Array(32));
+const MAX_KNOWN = 256;
+/** Identities a device holds: the main one and seven more, for processes of one computer that are open at once. */
+export const MESH_SLOTS = 8;
+
+export interface MeshOptions {
+  /** Where this device keeps its keys and what it knows of the mesh (mesh.json, readable by this user only). */
+  dir: string;
+  /** This device's name in the mesh (asked once; kept). */
+  name?: string;
+  /** What this device can do, said to every member (`advertise` changes it). */
+  caps?: string[];
+  /** The TCP port to listen on (kept from the first start, so an invite's addresses stay good). */
+  port?: number;
+  /** LAN discovery's UDP port; 0 turns it off. */
+  discoveryPort?: number;
+  /** A pvlink relay both sides can reach (see pvlink/relay): members that cannot reach each other meet there. */
+  relay?: { host: string; port: number };
+  /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
+  dht?: boolean | SwarmOptions;
+  /** How long a credential issued to a member lasts (365 days). */
+  credentialDays?: number;
+  /** Members that came or went. */
+  onMembers?: (members: MeshMember[]) => void;
+  /** Anything else for the node underneath (limits, timings...). */
+  node?: Partial<LanOptions>;
+  /**
+   * Which of this device's identities to use (0, the main one, by default): two processes of one computer open at once
+   * need two (with one, each connection of one would replace the other's). "auto" takes the first one no process holds.
+   * Only the main one listens on the kept port, keeps the state and lets invited devices in.
+   */
+  slot?: number | "auto";
+}
+
+export interface MeshMember { dev: string; name: string; caps: string[]; role?: string; near?: boolean }
+
+interface MeshState {
+  v: 1;
+  mesh: string;
+  secret: string;
+  issuers: string[];
+  issuerSeed?: string;
+  founder: string;
+  devSeed: string;
+  cred: string;
+  csig: string;
+  name: string;
+  role?: string;
+  caps: string[];
+  port?: number;
+  /** device id -> "host:port" list: only the founder's, from the invite */
+  addrs: Record<string, string[]>;
+  /** members met (device id -> name): relay rooms are kept for those */
+  known: Record<string, string>;
+  invites: Array<{ dev: string; role?: string; exp: number }>;
+  revoked: string[];
+  /** the identities after the main one (MESH_SLOTS - 1) */
+  slots?: Array<{ devSeed: string; cred: string; csig: string }>;
+}
+
+const ownerOfMesh = (mesh: string) => createHash("sha256").update("pvm:" + mesh).digest("hex").slice(0, 32);
+const guestOwner = (dev: string) => createHash("sha256").update("pvm-invite:" + dev).digest("hex").slice(0, 32);
+const cleanName = (s: unknown, fallback: string) => (typeof s === "string" ? [...s].filter((ch) => ch.charCodeAt(0) > 31 && ch.charCodeAt(0) !== 127).join("").trim().slice(0, 64) : "") || fallback;
+const cleanCaps = (a: unknown): string[] => (Array.isArray(a) ? [...new Set(a.filter((x): x is string => typeof x === "string" && /^[a-z0-9][a-z0-9._:-]{0,39}$/i.test(x)))].slice(0, 32) : []);
+
+function signCred(seed: Uint8Array, body: Record<string, unknown>) {
+  const bytes = utf8(canonicalJson(body));
+  return { cred: b64url(bytes), csig: b64url(ed25519.sign(bytes, seed)) };
+}
+
+/** "10m", "2h", "30s", "1d" or milliseconds. */
+export function parseTtl(t: string | number | undefined, fallback = 10 * 60_000): number {
+  if (t === undefined) return fallback;
+  if (typeof t === "number") return t > 0 ? t : fallback;
+  const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/.exec(t.trim());
+  if (!m) throw new PvlinkError("bad_ttl", `ttl ${t}: a number and ms, s, m, h or d`);
+  return Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[(m[2] ?? "ms") as "ms"]);
+}
+
+// ---------- the invite: version, issuer, founder, guest seed, guest signature, expiry, addresses, relay ----------
+
+interface Invite { issuer: Uint8Array; founder: Uint8Array; seed: Uint8Array; csig: Uint8Array; exp: number; addrs: string[]; relay?: { host: string; port: number } }
+
+function guestCred(seed: Uint8Array, exp: number) {
+  const dev = b64url(ed25519.getPublicKey(seed));
+  return { dev, body: { v: 2, owner: guestOwner(dev), dev, kem: ZERO_KEM, name: INVITE_NAME, exp } };
+}
+
+function encodeInvite(x: Invite): string {
+  const ip4 = x.addrs.map((a) => { const [h, p] = a.split(":"); return [...h!.split(".").map(Number), Number(p) >> 8, Number(p) & 255]; }).slice(0, 8);
+  const relay = x.relay ? utf8(`${x.relay.host}:${x.relay.port}`) : new Uint8Array(0);
+  const out = new Uint8Array(1 + 32 + 32 + 32 + 64 + 4 + 1 + ip4.length * 6 + 1 + relay.length);
+  let o = 0;
+  out[o++] = 1;
+  for (const b of [x.issuer, x.founder, x.seed, x.csig]) { out.set(b, o); o += b.length; }
+  new DataView(out.buffer).setUint32(o, Math.floor(x.exp / 1000)); o += 4;
+  out[o++] = ip4.length;
+  for (const a of ip4) { out.set(a, o); o += 6; }
+  out[o++] = relay.length; out.set(relay, o);
+  return PREFIX + b64url(out);
+}
+
+/** Reads an invite (it is not checked here: the founder checks it when the guest comes). */
+export function decodeInvite(s: string): Invite {
+  const bad = () => new PvlinkError("bad_invite", "not a pvlink invite");
+  if (typeof s !== "string" || !s.startsWith(PREFIX)) throw bad();
+  let b: Uint8Array; try { b = fromB64url(s.slice(PREFIX.length).trim()); } catch { throw bad(); }
+  if (b.length < 167 || b[0] !== 1) throw bad();
+  let o = 1;
+  const take = (n: number) => { const x = b.subarray(o, o + n); o += n; return x; };
+  const issuer = take(32), founder = take(32), seed = take(32), csig = take(64);
+  const exp = new DataView(b.buffer, b.byteOffset).getUint32(o) * 1000; o += 4;
+  const n = b[o++]!; if (o + n * 6 + 1 > b.length) throw bad();
+  const addrs: string[] = [];
+  for (let i = 0; i < n; i++) { const a = take(6); addrs.push(`${a[0]}.${a[1]}.${a[2]}.${a[3]}:${(a[4]! << 8) | a[5]!}`); }
+  const rl = b[o++]!; if (o + rl !== b.length) throw bad();
+  let relay: Invite["relay"];
+  if (rl) { const r = new TextDecoder().decode(take(rl)), i = r.lastIndexOf(":"); relay = { host: r.slice(0, i), port: Number(r.slice(i + 1)) }; if (!relay.host || !(relay.port > 0 && relay.port < 65536)) throw bad(); }
+  return { issuer, founder, seed, csig, exp, addrs, ...(relay ? { relay } : {}) };
+}
+
+/** This computer's IPv4 addresses that are not loopback (an invite's addresses). */
+function localAddrs(): string[] {
+  const out: string[] = [];
+  for (const list of Object.values(os.networkInterfaces())) for (const a of list ?? []) if (a.family === "IPv4" && !a.internal) out.push(a.address);
+  return out;
+}
+
+// ---------- state ----------
+
+function load(dir: string): MeshState | null {
+  const f = join(dir, "mesh.json");
+  if (!existsSync(f)) return null;
+  const s: unknown = JSON.parse(readFileSync(f, "utf8"));
+  if (!isObj(s) || s.v !== 1 || typeof s.mesh !== "string" || typeof s.devSeed !== "string") throw new PvlinkError("bad_state", `${f}: not a mesh state`);
+  return s as unknown as MeshState;
+}
+function save(dir: string, s: MeshState) {
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, "mesh.json"), tmp = f + ".tmp";
+  writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 });
+  renameSync(tmp, f);
+}
+
+/** Adds an invite to a founder's state and returns it (the state is saved by the caller). */
+function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): { invite: string; dev: string } {
+  if (!st.issuerSeed) throw new PvlinkError("not_founder", "only the device that founded the mesh can invite");
+  const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
+  const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
+  st.invites.push({ dev: g.dev, exp, ...(o.role ? { role: cleanName(o.role, "") } : {}) });
+  const addrs = [...(o.addrs ?? []), ...localAddrs().map((h) => `${h}:${port}`)].filter((a) => /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(a));
+  const founder = ed25519.getPublicKey(fromB64url(st.devSeed));
+  return { dev: g.dev, invite: encodeInvite({ issuer: fromB64url(st.issuers[0]!), founder, seed, csig: sig, exp, addrs, ...(o.relay ? { relay: o.relay } : {}) }) };
+}
+
+/**
+ * An invite made without opening the mesh - for a CLI, while another process (the one that serves) holds it open: that
+ * process picks the invite up from the folder. The mesh must have been opened once (its port is known).
+ */
+export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number } }): string {
+  const st = load(o.dir);
+  if (!st) throw new PvlinkError("no_mesh", `no mesh in ${o.dir}`);
+  if (!st.port) throw new PvlinkError("no_port", "open the mesh once first (its port goes into the invite)");
+  const r = makeInvite(st, st.port, o);
+  save(o.dir, st);
+  return r.invite;
+}
+
+/** Takes identity `n`'s lock in `dir` (a file holding this process id); a lock whose process has gone is taken over. */
+function lockSlot(dir: string, n: number): string | null {
+  const p = join(dir, `slot-${n}.lock`);
+  for (let k = 0; k < 2; k++) {
+    try { const fd = openSync(p, "wx", 0o600); writeFileSync(fd, String(process.pid)); closeSync(fd); return p; } catch (e) {
+      if ((e as { code?: string }).code !== "EEXIST") return null;
+      const pid = Number(readFileSync(p, "utf8"));
+      let alive = pid > 0 && pid !== process.pid;
+      if (alive) { try { process.kill(pid, 0); } catch (x) { alive = (x as { code?: string }).code === "EPERM"; } }
+      if (alive || pid === process.pid) return null;
+      try { unlinkSync(p); } catch { return null; }
+    }
+  }
+  return null;
+}
+
+// ---------- the mesh ----------
+
+export class Mesh {
+  readonly node: PeerNode;
+  private ads = new Map<string, { name: string; caps: string[]; role?: string }>();
+  private busy = new Map<string, number>();
+  private lobbies = new Set<string>();
+  private swarm: { stop(): Promise<void> } | null = null;
+  private alive = false;
+  private quit = new AbortController();
+  private used = new Set<string>();
+  private tick: ReturnType<typeof setInterval> | null = null;
+  private self: LanSelf;
+
+  private constructor(private st: MeshState, private o: MeshOptions, private slot = 0, private lock = "") {
+    const id = slot === 0 ? st : st.slots?.[slot - 1];
+    if (!id) throw new PvlinkError("no_slot", `this device has no identity ${slot}`);
+    this.self = { cred: id.cred, csig: id.csig, devSeed: fromB64url(id.devSeed) };
+    this.node = new PeerNode({
+      privateBeacon: true,
+      reconnect: true,
+      ...o.node,
+      self: () => this.self,
+      issuers: st.issuers.map(fromB64url),
+      ...(o.discoveryPort !== undefined ? { discoveryPort: o.discoveryPort } : {}),
+      listenPort: slot === 0 ? o.port ?? st.port ?? 0 : 0,
+      isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev)) || !!o.node?.isRevoked?.(p),
+      onPeers: (ps) => { this.peersChanged(ps); o.node?.onPeers?.(ps); },
+    });
+    this.node.handle("pvm-ad", (m) => typeof m.n === "string" && Array.isArray(m.c) && Array.isArray(m.k) && (m.rv === undefined || Array.isArray(m.rv)), (p, m) => this.heardAd(p, m));
+    this.node.serve("pvm-enroll", (b) => isObj(b) && typeof b.dev === "string" && b.dev.length < 64, (p, b) => this.enroll(p, b as { dev: string; name?: string }));
+  }
+
+  /** Opens the mesh kept in `dir`, or founds a new one there. */
+  static async open(o: MeshOptions): Promise<Mesh> {
+    let st = load(o.dir);
+    if (!st) {
+      const issuerSeed = ed25519.utils.randomSecretKey(), devSeed = ed25519.utils.randomSecretKey(), mesh = randomBytes(8).toString("hex");
+      const dev = b64url(ed25519.getPublicKey(devSeed)), name = cleanName(o.name, os.hostname());
+      st = {
+        v: 1, mesh, secret: randomBytes(32).toString("hex"), issuers: [b64url(ed25519.getPublicKey(issuerSeed))], issuerSeed: b64url(issuerSeed),
+        founder: dev, devSeed: b64url(devSeed), ...signCred(issuerSeed, { v: 2, owner: ownerOfMesh(mesh), dev, kem: ZERO_KEM, name, exp: Date.now() + 100 * 365 * 86_400_000 }),
+        name, caps: cleanCaps(o.caps), addrs: {}, known: {}, invites: [], revoked: [],
+      };
+      st.slots = Array.from({ length: MESH_SLOTS - 1 }, () => {
+        const sd = ed25519.utils.randomSecretKey(), d = b64url(ed25519.getPublicKey(sd));
+        return { devSeed: b64url(sd), ...signCred(issuerSeed, { v: 2, owner: ownerOfMesh(mesh), dev: d, kem: ZERO_KEM, name, exp: Date.now() + 100 * 365 * 86_400_000 }) };
+      });
+      save(o.dir, st);
+    } else if (o.caps) st.caps = cleanCaps(o.caps);
+    const n = (st.slots?.length ?? 0) + 1;
+    const order = o.slot === "auto" ? Array.from({ length: n }, (_, i) => i) : [o.slot ?? 0];
+    let slot = -1, lock: string | null = null;
+    for (const i of order) { if (i < 0 || i >= n) continue; lock = lockSlot(o.dir, i); if (lock) { slot = i; break; } }
+    if (!lock) throw new PvlinkError("busy", o.slot === "auto" ? `every identity in ${o.dir} is held by a process` : `identity ${o.slot ?? 0} in ${o.dir} is held by another process (slot: "auto" takes a free one)`);
+    const m = new Mesh(st, o, slot, lock);
+    try { await m.start(); } catch (e) { m.unlock(); throw e; }
+    return m;
+  }
+
+  get id() { return this.st.mesh; }
+  get dev() { return devOf(this.self); }
+  get name() { return this.st.name; }
+  get role() { return this.st.role; }
+  get isFounder() { return !!this.st.issuerSeed; }
+  /** What this device says it can do. */
+  get caps(): string[] { return [...this.st.caps]; }
+  get port() { return this.node.port; }
+  /** Which of this device's identities this process holds (0: the main one). */
+  get identity() { return this.slot; }
+  private unlock() { if (this.lock) { try { unlinkSync(this.lock); } catch { /* gone already */ } this.lock = ""; } }
+
+  private async start() {
+    this.alive = true;
+    await this.node.start();
+    if (this.slot === 0 && this.st.port !== this.node.port) { this.st.port = this.node.port; this.persist(); }
+    // a second process of this computer: the main one listens on the kept port
+    if (this.slot !== 0 && this.st.port) void this.node.connect("127.0.0.1", this.st.port);
+    // the founder at its addresses: one at a time, until one answers (they are often one computer's several addresses;
+    // dialled at once, every one that answered was a duplicate connection)
+    for (const [dev, list] of Object.entries(this.st.addrs)) if (dev !== this.dev) void (async () => {
+      for (const a of new Set(list)) {
+        if (!this.alive || this.node.peers().some((p) => p.dev === dev)) return;
+        const i = a.lastIndexOf(":");
+        if ((await this.node.connect(a.slice(0, i), Number(a.slice(i + 1))))?.dev === dev) return;
+      }
+    })();
+    if (this.o.dht) {
+      const { SwarmLink, privateTopic } = await import("./swarm.js");
+      const s = new SwarmLink(this.node, { ...(typeof this.o.dht === "object" ? this.o.dht : {}), topic: privateTopic("pvm:" + this.st.mesh, this.st.secret) });
+      try { await s.start(); this.swarm = s; } catch { /* no hyperswarm here: the other ways still work */ }
+    }
+    this.lobbyAll();
+    // the founder looks for invites another process made (a CLI beside a serving process), for their relay rooms
+    if (this.slot === 0 && this.st.issuerSeed && this.o.relay) this.tick = setInterval(() => this.syncInvites(), 2000).unref();
+  }
+
+  async stop() {
+    this.alive = false;
+    if (this.tick) clearInterval(this.tick);
+    this.quit.abort();
+    await this.swarm?.stop();
+    await this.node.stop();
+    this.unlock();
+  }
+
+  // ---------- invites ----------
+
+  /** Invites another process wrote to the folder (createInviteOffline) join this one's; used and expired ones leave. */
+  private syncInvites() {
+    const now = Date.now(), seen = new Set(this.st.invites.map((i) => i.dev));
+    let disk: MeshState["invites"] = [];
+    try { disk = load(this.o.dir)?.invites ?? []; } catch { /* a half-written file: next time */ }
+    for (const i of disk) if (!seen.has(i.dev) && !this.used.has(i.dev)) { this.st.invites.push(i); if (i.exp > now) this.lobby(i.dev, ""); }
+    this.st.invites = this.st.invites.filter((i) => i.exp > now && !this.used.has(i.dev));
+  }
+  /** Saves the state, keeping invites another process added meanwhile. */
+  private persist() { if (this.slot !== 0) return; if (this.st.issuerSeed) this.syncInvites(); save(this.o.dir, this.st); }
+
+  private pendingInvite(dev: string) {
+    const now = Date.now();
+    this.st.invites = this.st.invites.filter((i) => i.exp > now);
+    let inv = this.st.invites.find((i) => i.dev === dev);
+    if (!inv && this.slot === 0 && this.st.issuerSeed && !this.used.has(dev)) { this.syncInvites(); inv = this.st.invites.find((i) => i.dev === dev); }
+    return inv;
+  }
+
+  /**
+   * One string that lets one device join, until it is used or `ttl` passes ("10m" by default). Only the device that founded
+   * the mesh can make one. `role` is told to the device that joins; `addrs` adds "host:port" addresses (a public one).
+   */
+  createInvite(o: { ttl?: string | number; role?: string; addrs?: string[] } = {}): string {
+    if (this.slot !== 0) throw new PvlinkError("not_main", "invites are made by the main process (or createInviteOffline)");
+    const r = makeInvite(this.st, this.node.port, { ...o, ...(this.o.relay ? { relay: this.o.relay } : {}) });
+    this.persist();
+    this.lobby(r.dev, "");
+    return r.invite;
+  }
+
+  private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
+    const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
+    if (!inv || !this.st.issuerSeed) throw new PvlinkError("refused");
+    const more = Array.isArray(b.more) ? b.more.slice(0, MESH_SLOTS - 1).filter((d): d is string => typeof d === "string" && d.length < 64) : [];
+    let pub: Uint8Array; try { pub = fromB64url(b.dev); } catch { throw new PvlinkError("refused"); }
+    if (pub.length !== 32) throw new PvlinkError("refused");
+    this.used.add(inv.dev); // used: the guest identity is refused from now on
+    this.st.invites = this.st.invites.filter((i) => i !== inv);
+    const name = cleanName(b.name, "device");
+    this.st.known[b.dev] = name;
+    this.persist();
+    setImmediate(() => this.broadcastAd()); // the others learn of the new member (by device id: a relay room for it)
+    const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed);
+    const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
+    const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
+    return { ...c, more: extra, mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
+  }
+
+  /** Founder only: a member that may not come back (told to every member it meets). */
+  revoke(dev: string) {
+    if (!this.st.issuerSeed) throw new PvlinkError("not_founder", "only the device that founded the mesh can revoke");
+    if (!this.st.revoked.includes(dev)) this.st.revoked.push(dev);
+    delete this.st.known[dev];
+    this.persist();
+    this.broadcastAd();
+  }
+
+  // ---------- members, names and caps ----------
+
+  /** Says this device's name and caps to every member (and keeps them). */
+  advertise(a: { name?: string; caps?: string[] }) {
+    if (a.name !== undefined) this.st.name = cleanName(a.name, this.st.name);
+    if (a.caps !== undefined) this.st.caps = cleanCaps(a.caps);
+    this.persist();
+    this.broadcastAd();
+  }
+
+  /** Members connected now, with what they said they can do. */
+  members(): MeshMember[] {
+    return this.node.peers().filter((p) => p.name !== INVITE_NAME).map((p) => {
+      const ad = this.ads.get(p.dev);
+      return { dev: p.dev, name: ad?.name ?? p.name, caps: ad?.caps ?? [], ...(ad?.role ? { role: ad.role } : {}), ...(p.near ? { near: true } : {}) };
+    });
+  }
+
+  private adBody(ask = false) {
+    return { ...(ask ? { q: 1 } : {}), n: this.st.name, c: this.st.caps, k: Object.keys(this.st.known).slice(0, MAX_KNOWN), ...(this.st.role ? { r: this.st.role } : {}), ...(this.isFounder ? { rv: this.st.revoked } : {}) };
+  }
+  private broadcastAd() { for (const p of this.node.peers()) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-ad", this.adBody()); }
+
+  private heardAd(p: PeerInfo, m: Record<string, unknown>) {
+    if (p.name === INVITE_NAME) return;
+    // an ad that asks for ours (sent before theirs had come, whatever the order the two connections saw): answer it
+    if (m.q === 1) this.node.sendMsg(p.dev, "pvm-ad", this.adBody());
+    this.ads.set(p.dev, { name: cleanName(m.n, p.name), caps: cleanCaps(m.c), ...(typeof m.r === "string" ? { role: cleanName(m.r, "") } : {}) });
+    let changed = false;
+    if (this.st.known[p.dev] === undefined) { this.st.known[p.dev] = p.name; changed = true; }
+    for (const d of m.k as unknown[]) if (typeof d === "string" && d.length < 64 && d !== this.dev && this.st.known[d] === undefined && Object.keys(this.st.known).length < MAX_KNOWN && !this.st.revoked.includes(d)) { this.st.known[d] = ""; changed = true; }
+    // revocations count only from the founder
+    if (p.dev === this.st.founder && Array.isArray(m.rv)) for (const d of m.rv) if (typeof d === "string" && !this.st.revoked.includes(d)) { this.st.revoked.push(d); delete this.st.known[d]; changed = true; }
+    if (changed) { this.persist(); this.broadcastAd(); }
+    this.lobbyAll();
+    this.o.onMembers?.(this.members());
+  }
+
+  private peersChanged(ps: PeerInfo[]) {
+    // to every member at every change: a connection that replaced a duplicate carries none of what went over the old one
+    for (const p of ps) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-ad", this.adBody(!this.ads.has(p.dev)));
+    for (const dev of [...this.ads.keys()]) if (!ps.some((p) => p.dev === dev)) this.ads.delete(dev);
+    this.lobbyAll();
+    this.o.onMembers?.(this.members());
+  }
+
+  // ---------- the relay: a room for every member met and not connected ----------
+
+  private lobbyAll() { for (const dev of Object.keys(this.st.known)) this.lobby(dev, this.st.secret); }
+
+  private lobby(dev: string, secret: string) {
+    const r = this.o.relay;
+    if (!r || !this.alive || dev === this.dev || this.lobbies.has(dev)) return;
+    this.lobbies.add(dev);
+    void (async () => {
+      let wait = 1000;
+      try {
+        while (this.alive && !this.node.peers().some((p) => p.dev === dev) && (secret ? this.st.known[dev] !== undefined : !!this.pendingInvite(dev))) {
+          const t0 = Date.now();
+          const got = await relayDial(this.node, r.host, r.port, relayRoom(this.dev, dev, secret), 65_000, { signal: this.quit.signal });
+          if (got) break;
+          // the room timed out (a minute's wait): try again at once; an error: wait longer each time, up to 30 s
+          wait = Date.now() - t0 > 50_000 ? 1000 : Math.min(30_000, wait * 2);
+          await new Promise((res) => setTimeout(res, wait).unref());
+        }
+      } finally { this.lobbies.delete(dev); }
+    })();
+  }
+
+  // ---------- calls ----------
+
+  /** Serves a method to members (a guest identity is refused). */
+  serve(method: string, check: (body: unknown) => boolean, fn: (member: MeshMember, body: unknown) => unknown) {
+    this.node.serve(method, check, (p, b) => {
+      if (p.name === INVITE_NAME) throw new PvlinkError("refused");
+      return fn(this.members().find((m) => m.dev === p.dev) ?? { dev: p.dev, name: p.name, caps: [] }, b);
+    });
+  }
+
+  /** Calls a member by device id or by name. */
+  call(target: string, method: string, body: unknown = null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+    const m = this.members().find((x) => x.dev === target) ?? this.members().find((x) => x.name === target);
+    if (!m) return Promise.reject(new PvlinkError("gone"));
+    return this.counted(m.dev, () => this.node.call(m.dev, method, body, o));
+  }
+
+  private async counted<T>(dev: string, f: () => Promise<T>): Promise<T> {
+    this.busy.set(dev, (this.busy.get(dev) ?? 0) + 1);
+    try { return await f(); } finally { const n = (this.busy.get(dev) ?? 1) - 1; if (n) this.busy.set(dev, n); else this.busy.delete(dev); }
+  }
+
+  /**
+   * Calls any member that has `cap` (or the name `name`): the least busy first; when it goes, times out or has no such
+   * method, the next one. Waits up to `waitMs` (5 s) for such a member to be connected. Rejects `no_peer` when none is.
+   */
+  async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
+    const fits = (m: MeshMember) => (sel.cap === undefined || m.caps.includes(sel.cap)) && (sel.name === undefined || m.name === sel.name);
+    const tried = new Set<string>(), t0 = Date.now(), waitMs = o.waitMs ?? 5000;
+    let last: unknown = null;
+    for (;;) {
+      if (o.signal?.aborted) throw new PvlinkError("aborted");
+      const c = this.members().filter((m) => fits(m) && !tried.has(m.dev)).sort((a, b) => (this.busy.get(a.dev) ?? 0) - (this.busy.get(b.dev) ?? 0) || Math.random() - 0.5);
+      if (!c.length) {
+        if (Date.now() - t0 >= waitMs) throw last ?? new PvlinkError("no_peer", `no member with ${sel.cap ? "cap " + sel.cap : "name " + sel.name}`);
+        await new Promise((r) => setTimeout(r, 50));
+        continue;
+      }
+      const m = c[0]!;
+      tried.add(m.dev);
+      try { return await this.counted(m.dev, () => this.node.call(m.dev, method, body, o)); } catch (e) {
+        const code = (e as { code?: string }).code;
+        if (code !== "gone" && code !== "timeout" && code !== "no_method" && code !== "unsupported") throw e;
+        last = e;
+      }
+    }
+  }
+}
+
+/** Opens the mesh kept in `o.dir`, or founds a new one there (this device holds its issuer key and can invite). */
+export function createMesh(o: MeshOptions): Promise<Mesh> { return Mesh.open(o); }
+
+/**
+ * Joins a mesh with an invite: connects to the founder (at the invite's addresses, on the local network, or through its
+ * relay), gets a credential for a key made here, keeps it in `o.dir`, and opens the mesh. A `dir` that already holds
+ * that mesh simply opens it.
+ */
+export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: number }): Promise<Mesh> {
+  const x = decodeInvite(invite);
+  const had = load(o.dir);
+  if (had) {
+    if (had.issuers.includes(b64url(x.issuer))) return Mesh.open(o);
+    throw new PvlinkError("other_mesh", `${o.dir} already holds another mesh`);
+  }
+  if (x.exp <= Date.now()) throw new PvlinkError("expired", "the invite has expired");
+  const g = guestCred(x.seed, x.exp), founder = b64url(x.founder);
+  const guest: LanSelf = { cred: b64url(utf8(canonicalJson(g.body))), csig: b64url(x.csig), devSeed: x.seed };
+  const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
+  await n.start();
+  try {
+    const deadline = Date.now() + (o.timeoutMs ?? 60_000);
+    const here = () => n.peers().some((p) => p.dev === founder);
+    for (const a of x.addrs) { if (here()) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1))); }
+    if (!here() && x.relay) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, deadline - Date.now()));
+    while (!here() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100)); // LAN discovery
+    if (!here()) throw new PvlinkError("gone", "the founder could not be reached");
+    const devSeed = ed25519.utils.randomSecretKey(), dev = b64url(ed25519.getPublicKey(devSeed)), name = cleanName(o.name, os.hostname());
+    const extraSeeds = Array.from({ length: MESH_SLOTS - 1 }, () => ed25519.utils.randomSecretKey());
+    const r = (await n.call(founder, "pvm-enroll", { dev, name, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: 15_000 })) as Record<string, unknown>;
+    if (!isObj(r) || typeof r.cred !== "string" || typeof r.csig !== "string" || typeof r.mesh !== "string" || typeof r.secret !== "string") throw new PvlinkError("refused", "the founder's answer is not a credential");
+    const st: MeshState = {
+      v: 1, mesh: r.mesh, secret: r.secret, issuers: [b64url(x.issuer)], founder, devSeed: b64url(devSeed), cred: r.cred, csig: r.csig, name,
+      ...(typeof r.role === "string" && r.role ? { role: r.role } : {}),
+      caps: cleanCaps(o.caps), addrs: x.addrs.length ? { [founder]: x.addrs } : {}, known: { [founder]: cleanName(r.founderName, "") }, invites: [], revoked: [],
+    };
+    const more = Array.isArray(r.more) ? r.more : [];
+    st.slots = extraSeeds.map((sd, i) => ({ sd, c: more[i] as { cred?: unknown; csig?: unknown } | undefined })).filter((x) => typeof x.c?.cred === "string" && typeof x.c?.csig === "string").map((x) => ({ devSeed: b64url(x.sd), cred: x.c!.cred as string, csig: x.c!.csig as string }));
+    save(o.dir, st);
+  } finally { await n.stop(); }
+  return Mesh.open(o);
+}

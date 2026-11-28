@@ -69,11 +69,15 @@ export async function startRelay(o: RelayOptions = {}): Promise<Relay> {
  * Connects a node to a peer through a relay: both sides call it with the same room (relayRoom of their two devices).
  * Resolves with the peer once the handshake through the relay is done, or null.
  */
-export function relayDial(node: PeerNode, host: string, port: number, room: string, timeoutMs = 30_000): Promise<PeerInfo | null> {
-  return new Promise((resolve) => {
+export function relayDial(node: PeerNode, host: string, port: number, room: string, timeoutMs = 30_000, o: { /** 4.3: gives up the wait (a node that stops) */ signal?: AbortSignal } = {}): Promise<PeerInfo | null> {
+  return new Promise((done) => {
+    if (o.signal?.aborted) return done(null);
+    const resolve = (v: PeerInfo | null) => { o.signal?.removeEventListener("abort", onAbort); done(v); };
+    const onAbort = () => { clearTimeout(t); if (!s.destroyed) s.destroy(); resolve(null); };
     let s: net.Socket;
     try { s = net.connect({ host, port }); } catch { return resolve(null); }
     const t = setTimeout(() => { s.destroy(); resolve(null); }, timeoutMs);
+    o.signal?.addEventListener("abort", onAbort, { once: true });
     s.once("error", () => { clearTimeout(t); resolve(null); });
     s.once("connect", () => {
       s.write(room + "\n");

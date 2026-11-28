@@ -112,3 +112,42 @@ test("chaos: the connection dropped during a call, a stream, a fetch and a file 
   assert.ok(await until(() => A.n.peers().length === 0 && B2.peers().length === 0));
   assert.deepEqual(leftovers(A.n), clean); assert.deepEqual(leftovers(B2), clean);
 });
+
+test("chaos: four dials to one peer at once - it never looks gone, and a call over a connection dropped as a duplicate ends at once", async () => {
+  for (let round = 0; round < 5; round++) {
+    const da = testDevice("a"), db = testDevice("b"), seen: number[] = [], goneWhileHere: string[] = [];
+    // a layer (LanNode) learns of a peer leaving through connEnded(c, peerGone): a duplicate must never say gone
+    class Layer extends PeerNode { protected override connEnded(_c: unknown, peerGone: boolean) { if (peerGone) goneWhileHere.push("gone"); } }
+    const A = new Layer({ self: () => da, issuers: [ISSUER_PUB], discoveryPort: 0, onPeers: (ps) => seen.push(ps.length) });
+    const B = new PeerNode({ self: () => db, issuers: [ISSUER_PUB], discoveryPort: 0 });
+    await B.start(); await A.start();
+    B.serve("gm-slow", () => true, () => new Promise((r) => setTimeout(() => r(1), 400).unref()));
+    assert.ok(await A.connect("127.0.0.1", B.port));
+    const t0 = Date.now();
+    const call = A.call(db.dev, "gm-slow").then(() => "answered", (e: { code?: string }) => e.code);
+    await Promise.all([1, 2, 3, 4].map(() => A.connect("127.0.0.1", B.port)));
+    const r = await call;
+    assert.ok(r === "answered" || r === "gone", String(r));
+    assert.ok(Date.now() - t0 < 3000, `the call ended within ${Date.now() - t0} ms, not at its 30 s timeout`);
+    assert.ok(!seen.slice(1).includes(0), `A never reported the peer gone while a connection stayed: ${seen}`);
+    assert.deepEqual(goneWhileHere, [], "a layer was told the peer had gone while it was still connected");
+    assert.equal(A.peers().length, 1);
+    await A.stop(); await B.stop();
+  }
+});
+
+test("a stream handler that awaits before it listens still gets every byte, and the end after them", async (t) => {
+  const A = node("a"), B = node("b");
+  await B.n.start();
+  t.after(async () => { await A.n.stop(); await B.n.stop(); });
+  assert.ok(await A.n.connect("127.0.0.1", B.n.port));
+  const got: Buffer[] = []; let ended = false;
+  B.n.onStream("gm-late", async (_p, s) => {
+    await new Promise((r) => setTimeout(r, 100)); // the data and the end are all in by now
+    s.on("data", (d: Buffer) => got.push(d)); s.on("end", () => { ended = true; });
+  });
+  const s = A.n.openStream(B.d.dev, "gm-late"), big = randomBytes(300_000);
+  s.write(big.subarray(0, 1)); s.write(big.subarray(1)); s.end();
+  assert.ok(await until(() => ended));
+  assert.ok(Buffer.concat(got).equals(big));
+});

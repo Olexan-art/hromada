@@ -11,7 +11,28 @@ import { PvlinkError, type PeerInfo } from "./proto.js";
 export class PvStream extends EventEmitter {
   ended = false;
   private drainPending = false;
-  constructor(private c: Conn, readonly id: number, readonly kind: string, private closeOut: () => void) { super(); }
+  /** 4.3: what came before anybody listened to "data" (a handler that awaited something first lost it) - up to 16 MB */
+  private held: Buffer[] = [];
+  private heldBytes = 0;
+  private endHeld = false;
+  static MAX_HELD = 16 * 1024 * 1024;
+  constructor(private c: Conn, readonly id: number, readonly kind: string, private closeOut: () => void) {
+    super();
+    this.on("newListener", (ev) => { if (ev === "data" && (this.held.length || this.endHeld)) queueMicrotask(() => this.flush()); });
+  }
+  /** Bytes from the peer: to the listeners, or held until one comes. */
+  push(d: Buffer) {
+    if (this.listenerCount("data") && !this.held.length) { this.emit("data", d); return; }
+    this.heldBytes += d.length;
+    if (this.heldBytes > PvStream.MAX_HELD) { this.held = []; this.heldBytes = 0; this.end(); return; }
+    this.held.push(d);
+  }
+  /** The peer closed it: "end" once what is held has been read. */
+  finish() { if (this.held.length) this.endHeld = true; else this.emit("end"); }
+  private flush() {
+    while (this.held.length && this.listenerCount("data")) { const d = this.held.shift()!; this.heldBytes -= d.length; this.emit("data", d); }
+    if (!this.held.length && this.endHeld) { this.endHeld = false; this.emit("end"); }
+  }
   write(data: Uint8Array): boolean {
     if (this.ended) throw new PvlinkError("ended", "the stream has ended");
     for (let at = 0; at < data.length; at += 1024 * 1024) this.c.sendBinary(4, head(this.id), data.subarray(at, Math.min(data.length, at + 1024 * 1024)));
@@ -62,18 +83,18 @@ export class Streams {
     }
     if (x.t === "sclose") {
       const k = this.key(c.peer!.dev, x.id!), s = this.open_.get(k);
-      if (s && !s.ended) { s.ended = true; this.open_.delete(k); s.emit("end"); }
+      if (s && !s.ended) { s.ended = true; this.open_.delete(k); s.finish(); }
       return true;
     }
     return false;
   }
   data(c: Conn, id: number, d: Uint8Array) {
     const s = this.open_.get(this.key(c.peer!.dev, id));
-    if (s && !s.ended) s.emit("data", Buffer.from(d));
+    if (s && !s.ended) s.push(Buffer.from(d));
   }
   connEnded(c: Conn) {
     if (!c.peer) return;
     const pre = c.peer.dev + "|";
-    for (const [k, s] of this.open_) if (k.startsWith(pre)) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.emit("end"); } }
+    for (const [k, s] of this.open_) if (k.startsWith(pre)) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.finish(); } }
   }
 }

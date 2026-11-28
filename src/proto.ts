@@ -92,6 +92,8 @@ export interface LanOptions {
   now?: () => number;
   /** 0 turns discovery off (tests connect by hand). */
   discoveryPort?: number;
+  /** 4.3: the TCP port to listen on (a busy one falls back to any free port); default: any free port. */
+  listenPort?: number;
   broadcastTo?: string;
   announceMs?: number;
   /** A helper's work: run the task, hand each page to `page`, resolve when done. */
