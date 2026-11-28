@@ -96,3 +96,15 @@ test("names from a sender never become paths", () => {
   assert.equal(safeName("..."), "file");
   assert.equal(safeName("пісня 1.mp3"), "_1.mp3");
 });
+
+test("a receiver that goes before it answers the offer: the sender hears gone at once, not timeout", async (t) => {
+  const d = dir(); t.after(() => rmSync(d, { recursive: true, force: true }));
+  writeFileSync(join(d, "f.bin"), randomBytes(64 * 1024));
+  let B!: LanNode;
+  const p = await pair(t, { onFileOffer: () => { void B.stop(); return join(d, "in.bin"); } });
+  B = p.B;
+  const t0 = Date.now(), r = await p.A.sendFile(p.dev, join(d, "f.bin"));
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "gone");
+  assert.ok(Date.now() - t0 < 5000, `answered in ${Date.now() - t0} ms`);
+});
