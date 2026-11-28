@@ -11,7 +11,7 @@ import { createMesh, joinMesh, type Mesh } from "../src/mesh.js";
 const until = async (f: () => boolean, ms = 5000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 10)); return f(); };
 const fast = { discoveryPort: 0, node: { timings: { pingMs: 200, silentMs: 2000 } } };
 // a stand-in MCP server: answers every JSON-RPC line with its id and the process id
-const SERVER = `process.stdin.setEncoding("utf8"); let b = ""; process.stdin.on("data", (d) => { b += d; let i; while ((i = b.indexOf("\\n")) >= 0) { const m = JSON.parse(b.slice(0, i)); b = b.slice(i + 1); process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { pid: process.pid, method: m.method } }) + "\\n"); } });`;
+const SERVER = `process.stdin.setEncoding("utf8"); let b = ""; process.stdin.on("data", (d) => { b += d; let i; while ((i = b.indexOf("\\n")) >= 0) { const m = JSON.parse(b.slice(0, i)); b = b.slice(i + 1); process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { pid: process.pid, method: m.method, ...(m.method === "tools/list" ? { tools: [] } : {}) } }) + "\\n"); } });`;
 
 function client() {
   const stdin = new PassThrough(), stdout = new PassThrough(), lines: Array<{ id: number; result: { pid: number; method: string } }> = [];

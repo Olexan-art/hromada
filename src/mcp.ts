@@ -114,7 +114,7 @@ function pinToolsPage(file: string, server: string, dev: string, page: string, h
   let status: "same" | "new" | "changed" | "accepted" = "changed";
   const ok = updateLocked(file, (all) => {
     const cur = Object.hasOwn(all, server) && isRec(all[server]) ? (all[server] as { dev?: unknown; pages?: unknown }) : null;
-    const pages: Record<string, string> = cur && cur.dev === dev && isRec(cur.pages) ? { ...(cur.pages as Record<string, string>) } : {};
+    const pages = Object.assign(Object.create(null) as Record<string, string>, cur && cur.dev === dev && isRec(cur.pages) ? (cur.pages as Record<string, string>) : {});
     const had = Object.hasOwn(pages, page) ? pages[page] : undefined;
     if (had === hash) { status = "same"; return null; }
     if (had !== undefined && !accept) { status = "changed"; return null; }
@@ -211,10 +211,13 @@ const parse = (l: Buffer): unknown => { try { return JSON.parse(l.toString("utf8
 const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const rpcError = (id: unknown, code: number, message: string) => Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }) + "\n");
 /** 5.3: the hash a tools/list page is pinned by: every field of every tool (description, inputSchema...), keys sorted, tools by name. */
-export function toolsHash(tools: unknown[]): string {
+export function toolsHash(tools: unknown[], nextCursor: unknown = null): string {
   const sorted = [...tools].sort((a, b) => String(isRec(a) ? a.name : "").localeCompare(String(isRec(b) ? b.name : "")));
-  return createHash("sha256").update(canonicalJson(sorted)).digest("hex");
+  // the next page's cursor is part of the page: a page that suddenly points at a new one has changed
+  return createHash("sha256").update(canonicalJson({ tools: sorted, nextCursor: nextCursor ?? null })).digest("hex");
 }
+/** 5.3: tools/list requests followed at once, at most (one more is refused, never passed unchecked). */
+const MAX_LISTS = 64;
 
 /**
  * 5.0: ends a session's server and whatever it started. With `shell: true` the child is the shell: on Windows `kill()` ended
@@ -261,6 +264,7 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
   // 5.3: each message is read: calls are logged, and with `tools` only the listed ones reach the server
   const allowed = o.tools ? new Set(o.tools) : null, lists = new Set<string>();
   const fromClient = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+    if (!line.length) return; // an empty line carries nothing
     const m = parse(line);
     if (m === undefined) { if (allowed) return stop(); return feed(Buffer.concat([line, NL])); } // fail closed with a list
     if (Array.isArray(m)) {
@@ -273,7 +277,10 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
       o.onCall?.({ member: who, dev, tool, allowed: ok, ...(o.auditArgs && isRec(m.params) ? { args: m.params.arguments } : {}) });
       if (!ok) { if (m.id !== undefined) s.write(rpcError(m.id, -32602, `hromada: the tool "${tool}" is not exposed`)); return; }
     }
-    if (allowed && isRec(m) && m.method === "tools/list" && m.id !== undefined) lists.add(JSON.stringify(m.id));
+    if (allowed && isRec(m) && m.method === "tools/list" && m.id !== undefined) {
+      if (lists.size >= MAX_LISTS) { s.write(rpcError(m.id, -32000, "hromada: too many tool lists asked at once")); return; }
+      lists.add(JSON.stringify(m.id));
+    }
     feed(Buffer.concat([line, NL]));
   }, stop);
   if (h.rest.length) fromClient.push(h.rest);
@@ -289,7 +296,9 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
     // 5.3: the answer to tools/list lists the exposed tools only
     const out = (b: Buffer) => { if (s.ended) return; if (!s.write(b)) { child.stdout!.pause(); s.once("drain", () => child.stdout!.resume()); } };
     const fromServer = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+      if (!line.length) return;
       const m = parse(line);
+      if (Array.isArray(m)) return stop(); // fail closed: a batch would carry a list past the filter
       if (isRec(m) && m.id !== undefined && lists.delete(JSON.stringify(m.id)) && isRec(m.result) && Array.isArray(m.result.tools)) {
         m.result.tools = m.result.tools.filter((t) => isRec(t) && typeof t.name === "string" && allowed.has(t.name));
         return out(Buffer.from(JSON.stringify(m) + "\n"));
@@ -355,15 +364,16 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   const pins = readPins(pinFile);
   if (pins === null) throw new HromadaError("bad_state", `${pinFile} cannot be read: fix or remove it (a damaged pin file is never taken as "no pins")`);
   const pinned = o.repin ? undefined : Object.hasOwn(pins, o.server) && typeof pins[o.server] === "string" ? pins[o.server] : undefined;
-  if (pinned && o.peer && o.peer !== pinned && mesh.node.peers().find((p) => p.dev === pinned)?.name !== o.peer) {
-    throw new HromadaError("refused", `${o.server} is pinned to another device (${pinned.slice(0, 8)}); --repin with --peer to change it`);
-  }
+
   const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
   const fits = (dev: string) => (pinned ? dev === pinned : !o.peer || dev === o.peer || credName(dev) === o.peer);
   const pick = () => [...new Set(mesh.members().filter((m) => m.caps.includes(cap) && fits(m.dev)).map((m) => m.dev))];
   let found = pick();
   while (!found.length && Date.now() - t0 < waitMs) { await new Promise((r) => setTimeout(r, 100)); found = pick(); }
   if (!found.length) throw new HromadaError("no_peer", pinned ? `the device ${o.server} is pinned to (${pinned.slice(0, 8)}) is not connected; --repin to use another` : `no member exposes ${o.server}`);
+  if (pinned && o.peer && o.peer !== pinned && credName(pinned) !== o.peer) {
+    throw new HromadaError("refused", `${o.server} is pinned to another device (${credName(pinned) || pinned.slice(0, 8)}); --repin with --peer to change it`);
+  }
   if (found.length > 1) throw new HromadaError("ambiguous", `${found.length} devices expose ${o.server}: pass --peer with a device id or name`);
   const dev = found[0]!;
   const kept = pinned ? "kept" : writePin(pinFile, o.server, dev) ? "new" : "none";
@@ -380,11 +390,18 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
     // 5.3: the tools pin - which requests are tools/list (and for which page), and what their answers hash to
     const pinTools = o.pinTools !== false, lists = new Map<string, string>(), toolsFile = join(mesh.dir, "mcp-tools.json");
     let toolsChanged = false;
+    const end = () => { if (!s.ended) s.end(); };
     const fromServer = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
-      const m = pinTools ? parse(line) : undefined, key = isRec(m) && m.id !== undefined ? JSON.stringify(m.id) : "";
-      if (key && lists.has(key) && isRec(m) && isRec(m.result) && Array.isArray(m.result.tools)) {
+      if (!line.length) return;
+      const m = pinTools ? parse(line) : undefined;
+      // fail closed while the tools are pinned: a batch or a line that is not JSON could carry a list past the pin
+      if (pinTools && (m === undefined || Array.isArray(m))) return end();
+      const key = isRec(m) && m.id !== undefined ? JSON.stringify(m.id) : "";
+      if (key && lists.has(key)) {
         const page = lists.get(key)!; lists.delete(key);
-        const hash = toolsHash(m.result.tools as unknown[]), status = pinToolsPage(toolsFile, o.server, dev, page, hash, !!o.acceptTools);
+        if (!isRec(m) || m.error !== undefined) return toClient(Buffer.concat([line, NL])); // an error answer: nothing to pin
+        if (!isRec(m.result) || !Array.isArray(m.result.tools)) return toClient(rpcError(m.id, -32001, `hromada: "${o.server}" answered tools/list with no list`));
+        const hash = toolsHash(m.result.tools as unknown[], m.result.nextCursor), status = pinToolsPage(toolsFile, o.server, dev, page, hash, !!o.acceptTools);
         o.onTools?.({ status, hash });
         if (status === "changed") {
           toolsChanged = true;
@@ -392,20 +409,26 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
         }
       }
       toClient(Buffer.concat([line, NL]));
-    }, () => { if (!s.ended) s.end(); });
+    }, end);
     s.on("data", (d: Buffer) => { fromServer.push(d); if (closed) closeWhenQuiet(); });
     s.on("end", () => { if (quiet) clearTimeout(quiet); input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
     input.on("end", () => { closed = true; closeWhenQuiet(); });
     const toServer = (b: Buffer) => { if (s.ended) return; if (!s.write(b)) { input.pause(); s.once("drain", () => input.resume()); } };
     const fromClient = new Lines(o.maxLine ?? MAX_UNREAD, (line) => {
+      if (!line.length) return;
       if (pinTools) {
         const m = parse(line);
-        if (isRec(m) && m.method === "tools/list" && m.id !== undefined) lists.set(JSON.stringify(m.id), isRec(m.params) && typeof m.params.cursor === "string" ? m.params.cursor : "");
+        // a batch is refused while the tools are pinned: its answer would come as a batch, which the pin cannot check
+        if (Array.isArray(m)) return toClient(rpcError(null, -32600, "hromada: batches are not taken while the server's tools are pinned"));
+        if (isRec(m) && m.method === "tools/list" && m.id !== undefined) {
+          if (lists.size >= MAX_LISTS) return toClient(rpcError(m.id, -32000, "hromada: too many tool lists asked at once"));
+          lists.set(JSON.stringify(m.id), isRec(m.params) && typeof m.params.cursor === "string" ? m.params.cursor : "");
+        }
         // fail closed: after a changed tools list, no call of this session reaches the server
         if (toolsChanged && isRec(m) && m.method === "tools/call") { if (m.id !== undefined) toClient(rpcError(m.id, -32001, `hromada: the tools of "${o.server}" changed; calls are held until --accept-tools`)); return; }
       }
       toServer(Buffer.concat([line, NL]));
-    }, () => { if (!s.ended) s.end(); });
+    }, end);
     input.on("data", (d: Buffer) => fromClient.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
     input.resume();
   });

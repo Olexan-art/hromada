@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.3.0 - unreleased
+## 5.3.0 - 2026-11-28
 
 Least privilege and tamper evidence for exposed MCP servers (`test/mcp53.test.ts`):
 
@@ -17,6 +17,11 @@ Least privilege and tamper evidence for exposed MCP servers (`test/mcp53.test.ts
   after a look. `pinTools: false` turns it off.
 - **A log of calls**: who called which tool, and whether it was let through (`onCall`; on the command line to stderr,
   or `--audit FILE` as JSON lines, 0600). Arguments only with `--audit-args` (`auditArgs`): they can hold anything.
+- The pin covers each page's `nextCursor` (an unchanged first page that suddenly points at a new page has changed);
+  while the tools are pinned a batch or a line that is not JSON from the server ends the session, and a batch from the
+  client is refused (either could carry a list past the pin); at most 64 tool lists followed at once, each freed by any
+  answer (an error too); `--peer` is checked against the pin once the pinned device is connected (a fresh mesh refused
+  the right device); empty lines are nothing.
 - Both ends read MCP's newline-delimited JSON-RPC a message at a time; a line longer than 16 MB (`maxLine`) ends the
   session.
 
