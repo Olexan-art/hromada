@@ -41,6 +41,13 @@ Ed25519 key; at the end each checks that the peer's static key is the X25519 for
 split: the initiator sends with the first key, the responder with the second; they drive the XChaCha20-Poly1305 frames
 below (24-byte nonces, counters from 0), exactly as the older keys do.
 
+**Private hello (3.6, `privateHello`).** A node may open with `{"p":"pv-lan","v":1,"ch":…,"x":[…],"priv":1}` - no
+credential, no key. When either first frame is private, both sides run the Noise XX above with the prologue
+`"pv-lan/1 hs2 private" || initiator's first frame || responder's first frame`, and each side's credential
+(`{"cred","csig"}`, JSON) travels as the encrypted payload of its Noise message (the responder's in message 2, the
+initiator's in message 3, after the responder's was checked). A peer without hs2 is refused (`old_peer`): a private
+hello is for when every peer is 3.6 or later (`requireProto: ["hs2"]`).
+
 **Without hs2 (older peers):** each side answers with a **proof** frame:
 
 ```
@@ -92,7 +99,9 @@ A binary frame before the connection is open ends it. A binary type this version
 
 ## 6. Messages
 
-Every JSON message is an object with a string `t`. **3.1.1:** a known `t` whose fields do not fit its shape ends the
+Every JSON message is an object with a string `t`. The core node (`PeerNode`) knows `hi`, `ping`, `rk` and the file
+messages; the crawl layer (`LanNode`) adds `task` … `unkeep`; an application adds its own with `handle` (unknown types are
+ignored by a peer without a handler). **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
 
 | t | Fields | Meaning |
@@ -141,12 +150,11 @@ path, and answers `fileDone`. A part that does not match is removed.
 ## 9. Refusal codes
 
 `bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
-`bad_frame`, `old_peer`. None of them, and no event the library emits, carries an address.
+`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages). None of them, and no event the library emits, carries an address.
 
 ## 10. Known limits (to be addressed)
 
-- The hello is in the clear, hs2 included: a passive observer on the path sees both devices' credentials (owner, device,
-  name). Planned: a private hello for when every peer speaks hs2 - Noise first, the credential as the encrypted payload of
-  Noise messages 2 and 3 - enabled with `requireProto: ["hs2"]` once the telemetry shows no older peers.
+- The open hello, hs2 included, is in the clear: a passive observer sees the credentials. The private hello (3.6) removes
+  that and is turned on once the telemetry shows no older peers (it refuses peers without hs2).
 - The LAN announcement carries the device id in the clear. Planned: a rotating token.
 - No credential revocation; expiry is checked once, at connection time.

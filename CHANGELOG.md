@@ -3,6 +3,17 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 3.6.0 - 2026-11-28
+
+- The crawl protocol is a layer: `PeerNode` (node.ts) is the core - discovery, connections, limits, files, application
+  message types, statistics - and knows nothing of crawling; `LanNode` (crawl.ts) is `PeerNode` plus GLLmolfar's crawl
+  messages, registered the way any application registers its own. Its API is unchanged. `CORE_CHECKS`, `CRAWL_CHECKS`.
+- `privateHello`: the first frame carries no credential; the credentials travel inside Noise XX (payloads of messages 2
+  and 3). Tested with an observer on the path: no credential, device id or device name in the clear. It refuses peers
+  without hs2, so it stays off until the telemetry shows no older peers.
+- `limits`: unproved connections capped (32 in all, 4 per address), messages from a proved peer rate-limited (2000 a
+  second, bursts of 4000), the frame after the handshake configurable. New refusal codes `too_many`, `rate`.
+
 ## 3.5.0 - 2026-11-28
 
 - `hs2`: between current peers the session keys come from Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`, `src/noise.ts`,

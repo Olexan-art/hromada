@@ -6,11 +6,11 @@ The larger risk is not a broken cipher but a peer with a genuine credential send
 
 ## Threat model
 
-| Who | Can | Must hold | Status (3.5) |
+| Who | Can | Must hold | Status (3.6) |
 |---|---|---|---|
 | A peer with a valid credential, anonymous ones included | Send any message, block or file | The node stays up; memory and disk are bounded; the app decides what is allowed | Every message checked (`checkMsg`); app callbacks caught; file limits |
 | An active man in the middle | Change or cut bytes before encryption | No downgrade, no impersonation | hs2: both hellos are the Noise prologue (one byte changed breaks it); older peers: additions confirmed under the key |
-| A passive observer on the path | Read traffic and UDP | Not learn who talks to whom | **Open:** the hello carries the credential in the clear (hs2 too). Planned: a private hello once no older peers remain |
+| A passive observer on the path | Read traffic and UDP | Not learn who talks to whom | `privateHello`: no credential in the clear (Noise first). Off by default until no older peers remain; the open hello shows the credential |
 | A participant of the DHT topic | Look the topic up | Limited exposure, said plainly | **Open:** the addresses of all participants are visible to each other, by the DHT's nature |
 | A file sender | Choose name, size, content | No overwritten file, no full disk | `.part` then rename; existing files and links refused; free space checked; 4 per peer, 16 in all |
 | A stolen device key | Act as the device | Revocable before expiry | **Open:** no revocation; a credential holds until `exp` |
@@ -23,7 +23,9 @@ Out of scope: malware on the same computer; a stolen issuer key.
 | Resource | Default |
 |---|---|
 | Frame before the peer proved itself | 16 KiB |
-| Frame after | 16 MiB |
+| Frame after | 16 MiB (`limits.maxFrame`) |
+| Unproved connections | 32 in all, 4 per address (`limits.maxPending`, `limits.perAddress`) |
+| Messages from one proved peer | 2000 a second, bursts of 4000 (`limits.msgsPerSec`, `limits.burst`) |
 | Handshake | 10 s |
 | Silence before a connection ends | 45 s (`timings.silentMs`) |
 | Files coming in at once | 4 per peer, 16 in all (`maxFilesPerPeer`, `maxFiles`) |
@@ -31,7 +33,7 @@ Out of scope: malware on the same computer; a stolen issuer key.
 | Task: addresses | 100 000 |
 | Lists in messages | 1 000 000 items |
 
-Planned: a cap on unauthenticated connections, a message rate per peer, a smaller frame after authentication.
+A connection over a cap is closed at once (`too_many`, `rate`); the address used for the per-address cap stays inside the node.
 
 ## Cryptography
 

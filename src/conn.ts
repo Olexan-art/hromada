@@ -6,7 +6,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { b64url, concat, fromB64url, fromUtf8, utf8 } from "./util.js";
 import { NoiseXX } from "./noise.js";
-import { checkMsg, isObj, xList } from "./checks.js";
+import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
 import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LanTask, type PeerInfo, type Timings } from "./proto.js";
 
@@ -25,6 +25,12 @@ export interface Wire {
 export interface CrawlCopy { crawlId: number; origin: string; queue: { url: string; depth: number }[]; done: string[]; remaining: number; maxRps: number; at: number }
 
 export type Msg = { t: "hi"; caps?: string[]; x?: string[] } | { t: "rk" } | { t: "fileOffer"; f: FileMeta } | { t: "fileReply"; id: number; ok: boolean; have?: number; code?: string } | { t: "fileAck"; id: number; i: number } | { t: "fileEnd"; id: number } | { t: "fileDone"; id: number; ok: boolean } | { t: "pagesZ"; crawlId: number; batch: number; codec: number; z: string } | { t: "ping" } | { t: "keep"; copy: CrawlCopy } | { t: "unkeep"; crawlId: number } | { t: "pages"; crawlId: number; batch: number; recs: unknown[] } | { t: "pagesAck"; crawlId: number; batch: number; ok: boolean } | { t: "task"; task: LanTask } | { t: "page"; id: string; rec: unknown } | { t: "end"; id: string; n: number; code?: string } | { t: "cancel"; id: string };
+
+/** 3.6: what the node gives a connection beyond the basics. */
+export interface ConnExtras {
+  custom?: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
+  maxFrame?: number; msgsPerSec?: number; burst?: number; privateHello?: boolean;
+}
 
 export class Conn {
   peer: PeerInfo | null = null;
@@ -86,7 +92,19 @@ export class Conn {
   onMsg: (c: Conn, m: Msg) => void = () => {};
   onEnd: (c: Conn, code: LanCode) => void = () => {};
 
-  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = [], private tm: Timings = timingsOf(), private custom: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined = () => undefined) {
+  private custom: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
+  private maxFrame: number;
+  /** 3.6: messages a second, a token bucket: `burst` at once, refilled at `rate` a second; past it the connection ends. */
+  private rate: number; private tokens: number; private burst: number; private tokensAt = Date.now();
+  /** 3.6: this side opened with a private hello (no credential in the clear); `privateFlow`: this connection runs one. */
+  private myPrivate: boolean;
+  private privateFlow = false;
+  private gotHello = false;
+  constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = [], private tm: Timings = timingsOf(), x: ConnExtras = {}) {
+    this.custom = x.custom ?? (() => undefined);
+    this.maxFrame = x.maxFrame ?? MAX_FRAME;
+    this.rate = x.msgsPerSec ?? 2000; this.burst = x.burst ?? 4000; this.tokens = this.burst;
+    this.myPrivate = !!x.privateHello && mine.includes("hs2");
     sock.setNoDelay?.(true);
     this.hsTimer = setTimeout(() => this.end("timeout"), HANDSHAKE_MS);
     sock.on("data", (d) => this.data(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)));
@@ -94,7 +112,10 @@ export class Conn {
     sock.on("error", () => this.end("closed")); // the error names the address: it is not passed on
     sock.on("drain", () => { this.blocked = false; const w = this.waiters.splice(0); for (const f of w) f(); });
     // x: what this side adds; an older peer ignores the field and both sides fall back to the version it knows
-    this.myHello = utf8(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] }));
+    // 3.6, a private hello: no credential, no key - a peer learns who this is only inside Noise (hs2 required of the peer)
+    this.myHello = utf8(JSON.stringify(this.myPrivate
+      ? { p: "pv-lan", v: LAN_PROTO, ch: b64url(this.ch), x: [...this.mine], priv: 1 }
+      : { p: "pv-lan", v: LAN_PROTO, cred: me.cred, csig: me.csig, eph: b64url(this.ephPub), ch: b64url(this.ch), x: [...this.mine] }));
     this.frame(this.myHello);
   }
 
@@ -153,7 +174,7 @@ export class Conn {
       const t0 = performance.now();
       while (this.have >= 4 && !this.ended) {
         const h = this.peek(4), len = new DataView(h.buffer, h.byteOffset, 4).getUint32(0);
-        if (len > (this.proved ? MAX_FRAME : MAX_HELLO_FRAME)) return this.end("too_large");
+        if (len > (this.proved ? this.maxFrame : MAX_HELLO_FRAME)) return this.end("too_large");
         if (this.have < 4 + len) return;
         if (performance.now() - t0 > BUDGET_MS) { if (!this.later) { this.later = true; setImmediate(() => { this.later = false; this.pump(); }); } return; }
         this.take(4);
@@ -176,11 +197,15 @@ export class Conn {
   }
 
   private handle(f: Uint8Array) {
-    if (!this.peerHello) return this.hello(f);
+    if (!this.gotHello) return this.hello(f);
     if (!this.proved) return this.noise ? this.noiseStep(f) : this.proof(f);
     let pt: Uint8Array, m: Msg;
     try { pt = xchacha20poly1305(this.recvKey!, this.nonce(this.recvN++)).decrypt(f); } catch { return this.end("bad_frame"); }
     this.lastRx = Date.now();
+    // 3.6: a flood of messages from a proved peer ends its connection
+    const now = this.lastRx;
+    this.tokens = Math.min(this.burst, this.tokens + ((now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
+    if (--this.tokens < 0) return this.end("rate");
     if (pt[0] === 0x01) {
       // binary frames only once the connection is open; a type this version does not know is a newer peer's: ignored
       if (!this.ready || pt.length < 2) return this.end("bad_frame");
@@ -197,7 +222,7 @@ export class Conn {
     }
     let raw: unknown;
     try { raw = JSON.parse(fromUtf8(pt)); } catch { return this.end("bad_frame"); }
-    const verdict = checkMsg(raw);
+    const verdict = verdictOf(raw, CORE_CHECKS);
     if (verdict === "bad") return this.end("bad_frame");
     if (verdict === "unknown") {
       // an application's own message type (LanNode.handle) is checked by its own check; any other is a newer peer's: ignored
@@ -240,7 +265,9 @@ export class Conn {
     let parsed: unknown;
     try { parsed = JSON.parse(fromUtf8(f)); } catch { return this.end("bad_hello"); }
     if (!isObj(parsed)) return this.end("bad_hello");
-    const h = parsed as { p?: unknown; v?: unknown; cred?: unknown; csig?: unknown; eph?: unknown; ch?: unknown; x?: unknown };
+    const h = parsed as { p?: unknown; v?: unknown; cred?: unknown; csig?: unknown; eph?: unknown; ch?: unknown; x?: unknown; priv?: unknown };
+    this.gotHello = true;
+    if (h.priv === 1 || this.myPrivate) return this.privateHello(f, h);
     if (h.p !== "pv-lan" || h.v !== LAN_PROTO || typeof h.cred !== "string" || typeof h.csig !== "string" || typeof h.eph !== "string" || typeof h.ch !== "string") return this.end("bad_hello");
     const r = checkPeerCred(h.cred, h.csig, this.issuers, this.now());
     if ("code" in r) return this.end(r.code);
@@ -267,16 +294,49 @@ export class Conn {
     this.frame(utf8(JSON.stringify({ sig: b64url(proof) })));
   }
 
+  /**
+   * 3.6: a private hello on either side - the peer's credential comes inside Noise (the payloads of messages 2 and 3),
+   * never in the clear. Both must speak hs2; a peer that does not is refused (`old_peer`).
+   */
+  private privateHello(f: Uint8Array, h: { p?: unknown; v?: unknown; ch?: unknown; x?: unknown }) {
+    if (h.p !== "pv-lan" || h.v !== LAN_PROTO || typeof h.ch !== "string") return this.end("bad_hello");
+    let ch: Uint8Array;
+    try { ch = fromB64url(h.ch); } catch { return this.end("bad_hello"); }
+    if (ch.length !== 32) return this.end("bad_hello");
+    this.peerX = xList(h.x);
+    if (!this.peerX.includes("hs2") || !this.mine.includes("hs2")) return this.end("old_peer");
+    const order = Buffer.compare(Buffer.from(this.ch), Buffer.from(ch));
+    if (order === 0) return this.end("bad_hello");
+    this.privateFlow = true; this.peerCh = ch;
+    const initiator = order < 0, theirs = f.slice();
+    const prologue = concat(utf8(TAG + " hs2 private"), initiator ? this.myHello : theirs, initiator ? theirs : this.myHello);
+    this.noise = new NoiseXX(initiator, ed25519.utils.toMontgomerySecret(this.me.devSeed), prologue);
+    if (initiator) this.frame(this.noise.write());
+  }
+  private peerCh: Uint8Array = new Uint8Array(0);
+  /** A private flow: the peer's credential, read from a Noise payload; null when it holds, else the refusal. */
+  private takeCred(payload: Uint8Array): LanCode | null {
+    let c: unknown;
+    try { c = JSON.parse(fromUtf8(payload)); } catch { return "bad_cred"; }
+    if (!isObj(c) || typeof c.cred !== "string" || typeof c.csig !== "string") return "bad_cred";
+    const r = checkPeerCred(c.cred, c.csig, this.issuers, this.now());
+    if ("code" in r) return r.code;
+    if (r.peer.dev === devOf(this.me)) return "self";
+    this.peerHello = { eph: new Uint8Array(32), ch: this.peerCh, devPub: r.devPub, peer: r.peer };
+    return null;
+  }
   private noise: NoiseXX | null = null;
   private myHello: Uint8Array = new Uint8Array(0);
   /** hs2: one Noise message in, the answer out; at the end, the peer's static key must be its credential's device key. */
   private noiseStep(f: Uint8Array) {
     const n = this.noise!;
-    try {
-      n.read(f);
-      if (n.writes) this.frame(n.write());
-    } catch { return this.end("bad_proof"); }
+    let payload: Uint8Array;
+    try { payload = n.read(f); } catch { return this.end("bad_proof"); }
+    if (this.privateFlow && payload.length) { const code = this.takeCred(payload); if (code) return this.end(code); }
+    // in a private flow, this side's credential goes in its Noise payload (message 2 or 3), after the peer's was checked
+    try { if (n.writes) this.frame(n.write(this.privateFlow ? utf8(JSON.stringify({ cred: this.me.cred, csig: this.me.csig })) : undefined)); } catch { return this.end("bad_proof"); }
     if (!n.done) return;
+    if (!this.peerHello) return this.end("bad_cred");
     const expected = ed25519.utils.toMontgomery(this.peerHello!.devPub);
     if (Buffer.compare(Buffer.from(n.done.remoteStatic), Buffer.from(expected)) !== 0) return this.end("bad_proof");
     this.sendKey = n.done.send; this.recvKey = n.done.recv;

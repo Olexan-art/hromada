@@ -130,9 +130,9 @@ test("files: an existing file is never overwritten unless asked; a symbolic link
 test("a peer that goes mid-file: the sender hears at once (not after its 30 s timeout); the part is kept for a resume", async (t) => {
   const d = dir(); t.after(() => rmSync(d, { recursive: true, force: true }));
   writeFileSync(join(d, "big.bin"), randomBytes(48 * 1024 * 1024));
-  // the receiver goes 100 ms after it took the offer (whatever the machine's load, the transfer has begun by then)
+  // the receiver goes once its part exists and the transfer has begun (by the file, not by the clock: a loaded machine is slow)
   let B!: LanNode;
-  const p = await pair(t, { onFileOffer: () => { setTimeout(() => void B.stop(), 100); return join(d, "in.bin"); } });
+  const p = await pair(t, { onFileOffer: () => { const t = setInterval(() => { if (existsSync(join(d, "in.bin.part"))) { clearInterval(t); setTimeout(() => void B.stop(), 50); } }, 10); return join(d, "in.bin"); } });
   B = p.B; const { A, dev } = p;
   const t0 = Date.now(), r = await A.sendFile(dev, join(d, "big.bin"), { window: 1, chunk: 64 * 1024 });
   assert.equal(r.ok, false);

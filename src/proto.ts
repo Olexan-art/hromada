@@ -39,6 +39,18 @@ export let PEER_SILENT_MS = 45_000;
 /** @deprecated since 3.2: pass `timings` in LanOptions (this changes the default of every node in the process). */
 export function lanTimings(t: { pingMs?: number; silentMs?: number }) { if (t.pingMs) PING_MS = t.pingMs; if (t.silentMs) PEER_SILENT_MS = t.silentMs; }
 
+/** 3.6: limits against a flood. */
+export interface LanLimits {
+  /** connections not yet proved, at once (32) */
+  maxPending?: number;
+  /** of those, from one address, when the transport gives one (4) */
+  perAddress?: number;
+  /** messages a second from one proved peer (2000), and the burst allowed (4000); past it the connection ends (`rate`) */
+  msgsPerSec?: number;
+  burst?: number;
+  /** the largest frame after the handshake, in bytes (16 MiB) */
+  maxFrame?: number;
+}
 /** 3.2: a node's own timings (tests shorten them; two nodes in one process no longer share them). */
 export interface LanTimings { pingMs?: number; silentMs?: number; rekeyFrames?: number; rekeyMs?: number }
 export type Timings = { pingMs: number; silentMs: number; rekeyFrames: bigint; rekeyMs: number };
@@ -104,6 +116,13 @@ export interface LanOptions {
    * without them is refused as `old_peer`. Default: none, so 1.x peers still connect.
    */
   requireProto?: readonly string[];
+  /** 3.6: limits against a flood (defaults in parentheses). */
+  limits?: LanLimits;
+  /**
+   * 3.6: open with a private hello - no credential in the clear; peers learn who this is inside Noise (hs2). Only for
+   * when every peer is 3.6 or later: an older peer cannot answer it. Pair it with `requireProto: ["hs2"]`.
+   */
+  privateHello?: boolean;
   /** 3.2: heartbeat and rekey timings for this node (defaults: 15 s ping, 45 s silence, rekey every 100 000 frames or 5 min). */
   timings?: LanTimings;
 }
@@ -124,5 +143,5 @@ export class PvlinkError extends Error {
 }
 
 /** Why a connection was refused or ended: codes only, never an address. */
-export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer";
+export type LanCode = "bad_hello" | "bad_cred" | "bad_csig" | "expired" | "bad_proof" | "self" | "duplicate" | "timeout" | "closed" | "too_large" | "bad_frame" | "old_peer" | "too_many" | "rate";
 

@@ -21,7 +21,7 @@ await node.start(); // announces itself on the local network and connects to the
 
 | Import | What |
 |---|---|
-| `pvlink` | `LanNode`, credentials, `checkMsg`, `swarmTopic`, `SwarmLink` |
+| `pvlink` | `PeerNode` (the core), `LanNode` (the core with GLLmolfar's crawl layer), credentials, `swarmTopic`, `SwarmLink` |
 | `pvlink/hyperswarm` | `SwarmLink`, `swarmTopic` (needs `hyperswarm`) |
 | `pvlink/testing` | `ISSUER_PUB`, `issue`, `testDevice`, `memoryPair` |
 
