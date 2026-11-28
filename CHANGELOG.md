@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.0.0 - unreleased (the first public release)
+## 5.0.0 - 2026-11-28 (the first public release)
 
 - The package is **hromada** (it was pvlink, never published): `npm i hromada`, the command `hromada` (`hromada init`,
   `invite`, `join`, `members`, `hromada mcp expose`, `hromada mcp bridge`), the folder `~/.hromada`. `HromadaError`;
