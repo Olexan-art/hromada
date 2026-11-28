@@ -369,6 +369,8 @@ export class Mesh {
   }
 
   get id() { return this.st.mesh; }
+  /** 5.2: the folder this mesh is kept in (hromada/mcp keeps its pins there). */
+  get dir() { return this.o.dir; }
   get dev() { return devOf(this.self); }
   get name() { return this.st.name; }
   get role() { return this.st.role; }

@@ -29,8 +29,10 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
   init    [--name N]                       found a mesh on this computer
   invite  [--ttl 10m] [--addr host:port] [--qr]   print a one-time invite (--qr: also as a QR code for a phone camera)
   join    <invite> [--name N]              join a mesh with an invite
-  mcp expose --as NAME --cmd "COMMAND" [--allow a,b]   serve a stdio MCP server to the mesh (keeps running)
-  mcp bridge --server NAME [--peer P]      run in the AI client's MCP config instead of the server
+  mcp expose --as NAME --cmd "COMMAND" [--allow a,b] [--env KEY,KEY]   serve a stdio MCP server to the mesh
+                                           (keeps running; the server gets PATH/HOME-like variables only, plus --env)
+  mcp bridge --server NAME [--peer P] [--repin]   run in the AI client's MCP config instead of the server
+                                           (the first device used is pinned; --peer: device id or credential name)
   members                                  who is connected now
   top                                      live view: members, link, round trip, MB/s, streams (founder: r revokes)
   revoke  <name|device>                    founder: a member that may not come back (all its identities)
@@ -82,7 +84,8 @@ async function main() {
       if (!as || !command) throw new Error('expose --as NAME --cmd "COMMAND"');
       const m = await createMesh(base);
       const allow = flag("allow")?.split(",").map((s) => s.trim()).filter(Boolean);
-      const unexpose = exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
+      const envPass = flag("env")?.split(",").map((s) => s.trim()).filter(Boolean);
+      const unexpose = exposeMcp(m, { as, cmd: command, ...(allow ? { allow } : {}), ...(envPass ? { envPass } : {}), stderr: process.stderr, onSession: (e) => say(`${new Date().toISOString()} ${as}: ${e.event} (${e.member})${e.code != null ? " exit " + e.code : ""}`) });
       say(`exposing "${as}" to mesh ${m.id} as "${m.name}" (port ${m.port})${allow ? "" : "; every member may start it (--allow narrows that)"}; Ctrl+C stops`);
       // 5.0: running sessions' servers are ended with the command (they were left running)
       const stop = async () => { unexpose(); await m.stop(); process.exit(0); };
@@ -94,7 +97,8 @@ async function main() {
       if (!server) throw new Error("bridge --server NAME");
       const m = await createMesh(side);
       try {
-        const r = await bridgeMcp(m, { server, ...(flag("peer") ? { peer: flag("peer") } : {}) });
+        const r = await bridgeMcp(m, { server, ...(flag("peer") ? { peer: flag("peer") } : {}), ...(has("repin") ? { repin: true } : {}),
+          onPeer: (e) => { if (e.pinned === "new") say(`${server}: using ${e.name || "device"} (${e.dev.slice(0, 8)}) and pinned it: --repin to change`); } });
         if (r.code === "ended") say(`${server}: the session ended on the other side`);
       } finally { await m.stop(); }
       process.exit(0);

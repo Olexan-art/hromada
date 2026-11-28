@@ -3,6 +3,22 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.2.0 - unreleased
+
+MCP security review (docs/AUDIT-5.0.md, section "MCP, 5.2"; `test/mcpsec.test.ts`):
+
+- **The bridge no longer goes to whichever member advertises the server.** Caps and names in `pvm-ad` are what a member
+  says about itself: a hostile or compromised member could advertise `mcp:files` (and another device's name) and receive
+  the AI client's whole session - prompts, file contents, tool arguments - and answer with tools of its own. Now the
+  first device a server is used on is pinned (`mcp-pins.json` in the mesh folder) and only it is used; two devices on
+  first use are refused (`ambiguous`); `--peer` / `peer` matches a device id or the credential's name only; `--repin`
+  changes the pin.
+- **An exposed server gets a safe environment.** It inherited all of the exposing process's environment (API keys,
+  tokens) while any member may start it. Now it gets the variables the MCP SDK's own default keeps (PATH, HOME, USER...),
+  plus the ones named with `--env KEY,KEY` / `envPass`; `env` still replaces the whole environment.
+- **A member cannot make the exposing process hold unread input**: more than 16 MB its server has not read ends the
+  session (it could stream gigabytes into memory). Sessions per member: 4 (`maxSessionsPerMember`), of 8 per server.
+
 ## 5.1.0 - 2026-11-28
 
 - **hideIdentity** (hs3): the private hello with a pre-shared key - Noise XXpsk0, checked against every XXpsk vector of

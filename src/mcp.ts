@@ -9,6 +9,8 @@
 // newline-delimited JSON-RPC, and nothing here reads it. Every member of the mesh may start an exposed server; `allow`
 // narrows that to some members.
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Mesh, MeshMember } from "./mesh.js";
 import { HromadaError, type PeerInfo } from "./proto.js";
@@ -25,6 +27,14 @@ export interface ExposeOptions {
   args?: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * 5.2: names of this process's environment variables the server also gets, beside the safe default set (PATH, HOME,
+   * USER and the like, as the MCP SDK gives a server it starts). Without `env` or this, an API key in this process's
+   * environment never reaches a server any member may start. `env` replaces the whole environment instead.
+   */
+  envPass?: string[];
+  /** 5.2: sessions one member may hold at once (4); `maxSessions` stays the cap for all. */
+  maxSessionsPerMember?: number;
   /** Members that may start it (device ids or names); default: every member. */
   allow?: string[];
   /** Sessions at once (8): one more is closed at once. */
@@ -66,13 +76,13 @@ function into(r: Readable, s: PvStream) {
  */
 export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
   if (!NAME.test(o.as)) throw new HromadaError("bad_name", `${o.as}: letters, digits, dot, dash, underscore`);
-  const servers = exposed.get(mesh) ?? new Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>();
+  const servers = exposed.get(mesh) ?? new Map<string, Exposed>();
   if (!exposed.has(mesh)) {
     exposed.set(mesh, servers);
     mesh.node.onStream(MCP_KIND, (peer, s) => header(s, (h) => session(mesh, servers, peer, s, h)));
   }
   if (servers.has(o.as)) throw new HromadaError("taken", `${o.as} is exposed already`);
-  servers.set(o.as, { o, live: new Set() });
+  servers.set(o.as, { o, live: new Set(), owner: new Map() });
   mesh.advertise({ caps: [...new Set([...mesh.caps, "mcp:" + o.as])] });
   return () => {
     const x = servers.get(o.as); servers.delete(o.as);
@@ -80,7 +90,24 @@ export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
     mesh.advertise({ caps: mesh.caps.filter((c) => c !== "mcp:" + o.as) });
   };
 }
-const exposed = new WeakMap<Mesh, Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>>();
+type Exposed = { o: ExposeOptions; live: Set<ChildProcess>; owner: Map<ChildProcess, string> };
+const exposed = new WeakMap<Mesh, Map<string, Exposed>>();
+const MAX_UNREAD = 16 * 1024 * 1024;
+
+/**
+ * 5.2: the environment a server gets by default - the variables the MCP SDK's own getDefaultEnvironment keeps (enough to
+ * find programs and a home folder), plus the ones named in `pass`. Never the rest: API keys and tokens in this process's
+ * environment stay here.
+ */
+export const SAFE_ENV = process.platform === "win32"
+  ? ["APPDATA", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH", "PATHEXT", "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERNAME", "USERPROFILE", "PROGRAMFILES", "COMSPEC", "WINDIR"]
+  : ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER", "LANG", "TMPDIR"];
+export function serverEnv(pass: readonly string[] = []): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  const want = new Set([...SAFE_ENV, ...pass].map((k) => (process.platform === "win32" ? k.toUpperCase() : k)));
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && want.has(process.platform === "win32" ? k.toUpperCase() : k) && !v.startsWith("() {")) out[k] = v;
+  return out;
+}
 
 /**
  * 5.0: ends a session's server and whatever it started. With `shell: true` the child is the shell: on Windows `kill()` ended
@@ -93,7 +120,7 @@ export function killTree(c: ChildProcess) {
   } else { try { process.kill(-c.pid, "SIGTERM"); } catch { c.kill(); } }
 }
 
-function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<ChildProcess> }>, peer: PeerInfo, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
+function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
   const dev = peer.dev, name = typeof h?.head.mcp === "string" ? h.head.mcp : "", x = servers.get(name);
   // 5.0: only a member (never an invite's guest identity, which the node refuses streams too)
   const member: MeshMember | undefined = mesh.members().find((m) => m.dev === dev);
@@ -102,20 +129,22 @@ function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<
   const o = x.o;
   // 5.0: `allow` names a device id or the name in the member's credential (signed by the founder, unique in the mesh) -
   // not the name a member advertises about itself, which any member can set to another's
-  if ((o.allow && !o.allow.includes(dev) && !o.allow.includes(peer.name)) || x.live.size >= (o.maxSessions ?? 8)) {
+  const mine = [...x.owner.values()].filter((d) => d === dev).length;
+  if ((o.allow && !o.allow.includes(dev) && !o.allow.includes(peer.name)) || x.live.size >= (o.maxSessions ?? 8) || mine >= (o.maxSessionsPerMember ?? 4)) {
     o.onSession?.({ member: who, event: "refused" }); s.end(); return;
   }
-  const base = { cwd: o.cwd, env: o.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" };
+  const base = { cwd: o.cwd, env: o.env ?? serverEnv(o.envPass), stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" };
   const child = o.args ? spawn(o.cmd, o.args, base) : spawn(o.cmd, { ...base, shell: true });
-  x.live.add(child);
+  x.live.add(child); x.owner.set(child, dev);
   o.onSession?.({ member: who, event: "start" });
   child.stdin!.on("error", () => {});
   if (h.rest.length) child.stdin!.write(h.rest);
-  s.on("data", (d: Buffer) => child.stdin!.write(d));
+  // 5.2: a member cannot make this process hold more than 16 MB its server has not read (it streamed gigabytes before)
+  s.on("data", (d: Buffer) => { if (child.stdin!.writableLength > MAX_UNREAD) { o.onSession?.({ member: who, event: "refused" }); s.end(); killTree(child); return; } child.stdin!.write(d); });
   s.on("end", () => { child.stdin!.end(); setTimeout(() => killTree(child), 2000).unref(); });
   into(child.stdout!, s);
   child.stderr!.on("data", (d: Buffer) => o.stderr?.write(d));
-  const done = (code: number | null) => { if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
+  const done = (code: number | null) => { x.owner.delete(child); if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
   child.on("exit", (code) => done(code));
   child.on("error", () => done(null));
 }
@@ -123,8 +152,16 @@ function session(mesh: Mesh, servers: Map<string, { o: ExposeOptions; live: Set<
 export interface BridgeOptions {
   /** The exposed server's name. */
   server: string;
-  /** A member to use (device id or name); default: any that exposes `server`, the least busy. */
+  /**
+   * The member to use: its device id or the name in its credential (never a name a member advertises about itself).
+   * 5.2: without it, the device this server was first used on (kept in the mesh folder, "pinned"); the first time, the one
+   * member that exposes it - several are refused as ambiguous.
+   */
   peer?: string;
+  /** 5.2: forget the device this server is pinned to and take `peer` (or the one member exposing it) instead. */
+  repin?: boolean;
+  /** 5.2: told which device the session goes to (for a log on stderr: stdout belongs to the client). */
+  onPeer?: (e: { dev: string; name: string; pinned: "kept" | "new" | "none" }) => void;
   /** How long to wait for such a member (30 s). */
   waitMs?: number;
   stdin?: Readable;
@@ -143,11 +180,24 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   const input = o.stdin ?? process.stdin, output = o.stdout ?? process.stdout;
   input.pause(); // what the client writes before the stream is open waits here
   const t0 = Date.now(), waitMs = o.waitMs ?? 30_000, cap = "mcp:" + o.server;
-  const pick = () => mesh.members().filter((m) => m.caps.includes(cap) && (!o.peer || m.dev === o.peer || m.name === o.peer))[0];
-  let m = pick();
-  while (!m && Date.now() - t0 < waitMs) { await new Promise((r) => setTimeout(r, 100)); m = pick(); }
-  if (!m) throw new HromadaError("no_peer", `no member exposes ${o.server}`);
-  const s = mesh.node.openStream(m.dev, MCP_KIND);
+  // 5.2: the session goes to the device it went to before (pinned), never to whichever member advertises the server: a
+  // member can advertise any cap and any name, and would have received the client's whole session (and could answer
+  // with tools of its own). The credential's name (signed by the founder) or the device id choose; one device or none.
+  const pinFile = join(mesh.dir, "mcp-pins.json");
+  let pins: Record<string, string> = {};
+  try { pins = JSON.parse(readFileSync(pinFile, "utf8")) as Record<string, string>; } catch { /* none yet */ }
+  const pinned = o.repin ? undefined : pins[o.server];
+  const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
+  const fits = (dev: string) => (pinned ? dev === pinned : !o.peer || dev === o.peer || credName(dev) === o.peer);
+  const pick = () => [...new Set(mesh.members().filter((m) => m.caps.includes(cap) && fits(m.dev)).map((m) => m.dev))];
+  let found = pick();
+  while (!found.length && Date.now() - t0 < waitMs) { await new Promise((r) => setTimeout(r, 100)); found = pick(); }
+  if (!found.length) throw new HromadaError("no_peer", pinned ? `the device ${o.server} is pinned to (${pinned.slice(0, 8)}) is not connected; --repin to use another` : `no member exposes ${o.server}`);
+  if (found.length > 1) throw new HromadaError("ambiguous", `${found.length} devices expose ${o.server}: pass --peer with a device id or name`);
+  const dev = found[0]!;
+  if (!pinned) { pins[o.server] = dev; try { writeFileSync(pinFile, JSON.stringify(pins, null, 1), { mode: 0o600 }); } catch { /* read-only: not pinned */ } }
+  o.onPeer?.({ dev, name: credName(dev), pinned: pinned ? "kept" : "new" });
+  const s = mesh.node.openStream(dev, MCP_KIND);
   s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
   return new Promise((resolve) => {
     let closed = false, quiet: ReturnType<typeof setTimeout> | null = null;

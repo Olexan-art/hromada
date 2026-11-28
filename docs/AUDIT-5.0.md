@@ -39,6 +39,21 @@ process); the other tests were written against the fixed code only.
 | R1 | Medium | recpack | `extractFile` wrote whatever size the manifest declared: under 1 MB of archive can name 21 GB of zeros. | Fixed: refused before anything is written past `maxBytes`, **20 GiB by default** (`Infinity` lifts it). | audit110 |
 | R2 | Low | recpack | `archiveFile({ cdc })` took any average: tiny or fractional ones made degenerate chunk lists. | Fixed: 4 KB to 16 MB, an integer (`RangeError` otherwise). | audit110 |
 
+## MCP, 5.2 (a second look at hromada/mcp)
+
+| # | Severity | Finding | Status | Test |
+|---|---|---|---|---|
+| M1 | High | The bridge took the first member that advertised `mcp:<server>`, and `--peer` also matched the name a member advertises. Caps and names in `pvm-ad` are self-asserted: a hostile member received the client's session (prompts, files, tool arguments) and could answer with poisoned tools. | Fixed: pin on first use (`mcp-pins.json`), `ambiguous` with two candidates, `--peer` by device id or credential name, `--repin`. | mcpsec 1 (reverted, it fails) |
+| M2 | Medium | An exposed server inherited the exposing process's whole environment (API keys), and any allowed member starts it. | Fixed: the MCP SDK's safe default set, plus `envPass` / `--env`. | mcpsec 2 |
+| M3 | Medium | Input the server did not read was buffered without limit in the exposing process. | Fixed: 16 MB, then the session ends. | mcpsec 3 |
+| M4 | Low | One member could hold all 8 sessions of a server. | Fixed: 4 per member by default. | mcpsec 3 |
+
+Checked and sound: the stream is bound to one authenticated connection (a stream id from another connection or device is
+dropped, 5.0 N4); traffic is Noise XX + AES-256-GCM end to end, a relay sees ciphertext; an invite's guest identity
+cannot open a stream (5.0 A1); a revoked device is disconnected at once and its sessions' servers end with their
+streams (5.0 A4, N3). Out of hromada's reach, and stated in SECURITY.md: what an allowed member can do with the server's
+own tools, and tool poisoning by a server the owner chose to expose.
+
 ## Checked and found sound (no change)
 
 - **Noise XX** (`noise.ts`): the message pattern (e / e, ee, s, es / s, se), the order of MixHash and MixKey, the nonce

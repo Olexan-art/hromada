@@ -46,6 +46,9 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 Немає спільної мережі? `npx hromada relay` на будь-якому сервері, до якого мають доступ обидва, потім `--relay host:41819`
 усюди. `npx hromada invite --qr` показує запрошення QR-кодом.
 
+Міст закріплює пристрій, яким скористався вперше (інший учасник, що оголосить `files`, ніколи не отримає вашу сесію);
+сервер бачить лише змінні на кшталт PATH/HOME (`--env KEY` передає більше), тож ваші API-ключі лишаються на місці.
+
 Міст (bridge) запускається там, де клієнт очікує сервер, і передає його stdio через мережу. `npx hromada top` показує,
 хто підключений і як (LAN, напряму, DHT, relay), затримку та МБ/с; засновник може звідти відкликати учасника.
 
@@ -106,7 +109,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 88 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 91 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`
