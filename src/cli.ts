@@ -42,7 +42,8 @@ const HELP = `hromada - a mesh of your own computers, end-to-end encrypted, no s
 
   --version                                print the version
 
-  every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P`;
+  every command: --dir D (default ~/.hromada)  --relay host:port  --dht  --port P
+                 --hide-identity (with init: strangers who connect learn nothing; every member must run 5.1+)`;
 
 async function main() {
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
@@ -52,7 +53,7 @@ async function main() {
   }
   const dir = flag("dir") ?? join(os.homedir(), ".hromada");
   const relay = hostPort(flag("relay"));
-  const base: MeshOptions = { dir, ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };
+  const base: MeshOptions = { dir, ...(has("hide-identity") ? { hideIdentity: true } : {}), ...(flag("name") ? { name: flag("name") } : {}), ...(relay ? { relay } : {}), ...(has("dht") ? { dht: true } : {}), ...(flag("port") ? { port: Number(flag("port")) } : {}) };
   // 5.0: the commands that look or bridge take any free identity, so they run beside `expose` (which holds the main one)
   const side: MeshOptions = { ...base, slot: "auto" };
   switch (cmd) {

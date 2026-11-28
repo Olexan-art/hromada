@@ -109,7 +109,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 91 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 96 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`

@@ -20,15 +20,21 @@ export function relayRoom(devA: string, devB: string, secret = ""): string {
   return createHash("sha256").update(`pvlink-relay\u0000${x}\u0000${y}\u0000${secret}`).digest("hex");
 }
 
-export interface RelayOptions { port?: number; host?: string; /** rooms waiting at once (1000) */ maxRooms?: number; /** clients at once (4000) */ maxClients?: number; /** how long a room waits for its second client (60 s) */ waitMs?: number }
+export interface RelayOptions { port?: number; host?: string; /** 5.2: clients at once from one address (64) and rooms one address keeps waiting (16) */ perAddress?: { clients?: number; rooms?: number }; /** rooms waiting at once (1000) */ maxRooms?: number; /** clients at once (4000) */ maxClients?: number; /** how long a room waits for its second client (60 s) */ waitMs?: number }
 export interface Relay { port: number; rooms(): number; close(): Promise<void> }
 
 /** Starts a relay. It joins two clients per room; a third in a full room, a bad first line or a full relay is closed. */
 export async function startRelay(o: RelayOptions = {}): Promise<Relay> {
-  const waiting = new Map<string, { sock: net.Socket; timer: ReturnType<typeof setTimeout> }>();
+  const waiting = new Map<string, { sock: net.Socket; timer: ReturnType<typeof setTimeout>; unroom: () => void }>();
+  const perIp = new Map<string, number>(), roomsBy = new Map<string, number>();
   const live = new Set<net.Socket>();
   const server = net.createServer((sock) => {
     if (live.size >= (o.maxClients ?? 4000)) return void sock.destroy();
+    // 5.2: one address cannot take the relay: 64 clients and 16 waiting rooms at most (it could hold all 1000 rooms)
+    const ip = sock.remoteAddress ?? "";
+    if ((perIp.get(ip) ?? 0) >= (o.perAddress?.clients ?? 64)) return void sock.destroy();
+    perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
+    sock.once("close", () => { const n = (perIp.get(ip) ?? 1) - 1; if (n > 0) perIp.set(ip, n); else perIp.delete(ip); });
     live.add(sock); sock.on("close", () => live.delete(sock)); sock.on("error", () => {});
     let head = Buffer.alloc(0);
     const t = setTimeout(() => sock.destroy(), 5000); // the room line comes at once or not at all
@@ -41,15 +47,17 @@ export async function startRelay(o: RelayOptions = {}): Promise<Relay> {
       if (!/^[0-9a-f]{64}$/.test(room) || head[64] !== 0x0a) return void sock.destroy();
       const first = waiting.get(room);
       if (!first) {
-        if (waiting.size >= (o.maxRooms ?? 1000)) return void sock.destroy();
+        if (waiting.size >= (o.maxRooms ?? 1000) || (roomsBy.get(ip) ?? 0) >= (o.perAddress?.rooms ?? 16)) return void sock.destroy();
+        roomsBy.set(ip, (roomsBy.get(ip) ?? 0) + 1);
+        const unroom = () => { const n = (roomsBy.get(ip) ?? 1) - 1; if (n > 0) roomsBy.set(ip, n); else roomsBy.delete(ip); };
         sock.pause(); // nothing is read (or held) until the pair is made
-        const timer = setTimeout(() => { waiting.delete(room); sock.destroy(); }, o.waitMs ?? 60_000);
-        waiting.set(room, { sock, timer });
-        sock.once("close", () => { if (waiting.get(room)?.sock === sock) { clearTimeout(timer); waiting.delete(room); } });
+        const timer = setTimeout(() => { if (waiting.get(room)?.sock === sock) { waiting.delete(room); unroom(); } sock.destroy(); }, o.waitMs ?? 60_000);
+        waiting.set(room, { sock, timer, unroom });
+        sock.once("close", () => { if (waiting.get(room)?.sock === sock) { clearTimeout(timer); waiting.delete(room); unroom(); } });
         return;
       }
       // the second client: join the two, the first one's early bytes first
-      waiting.delete(room); clearTimeout(first.timer);
+      waiting.delete(room); clearTimeout(first.timer); first.unroom();
       const a = first.sock, b = sock;
       void rest;
       a.write("OK\n"); b.write("OK\n");

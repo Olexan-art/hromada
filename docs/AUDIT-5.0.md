@@ -47,6 +47,12 @@ process); the other tests were written against the fixed code only.
 | M2 | Medium | An exposed server inherited the exposing process's whole environment (API keys), and any allowed member starts it. | Fixed: the MCP SDK's safe default set, plus `envPass` / `--env`. | mcpsec 2 |
 | M3 | Medium | Input the server did not read was buffered without limit in the exposing process. | Fixed: 16 MB, then the session ends. | mcpsec 3 |
 | M4 | Low | One member could hold all 8 sessions of a server. | Fixed: 4 per member by default. | mcpsec 3 |
+| M5 | High | `mesh.call`, `callAny({ name })` and `dropSend` resolved names by the advertised name: a member calling itself "laptop" received calls and files meant for the laptop. | Fixed: device id or credential name only (`Mesh.member`). | review52 1 (reverted, it fails) |
+| M6 | Medium | The pin file was written without a lock or rename (bridges started at once could truncate it) and a damaged file was read as "no pins"; `--peer` was ignored when a pin existed; `pins["toString"]` read the prototype. | Fixed: locked, written whole, damaged = `bad_state`, conflict refused, own keys only. | review52 2 |
+| M7 | Medium | Any member could fill another's list of known members (256 made-up ids), pushing out real ones and opening 256 relay waits. | Fixed: from the founder only, device keys only. | review52 3 (reverted, it fails) |
+| M8 | Medium | One address could hold all of a relay's waiting rooms. | Fixed: 16 rooms and 64 clients per address. | review52 4 |
+| M9 | Low | A server ignoring SIGTERM stayed (Unix); a revoked member's session server got 2 s. | Fixed: SIGKILL after 3 s; at once when the member is gone. | review52 5 |
+| M10 | Low | Credentials travelled in the clear by default (the private hello was opt-in). | Fixed: on by default in hromada/mesh; `--hide-identity` in the CLI. | existing suites |
 
 Checked and sound: the stream is bound to one authenticated connection (a stream id from another connection or device is
 dropped, 5.0 N4); traffic is Noise XX + AES-256-GCM end to end, a relay sees ciphertext; an invite's guest identity

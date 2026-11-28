@@ -79,7 +79,11 @@ export interface MeshOptions {
 const meshPsk = (secret: string) => new Uint8Array(hkdfSync("sha256", Buffer.from(secret, "hex"), Buffer.alloc(0), "hromada mesh psk", 32));
 const invitePsk = (seed: Uint8Array) => new Uint8Array(hkdfSync("sha256", seed, Buffer.alloc(0), "hromada invite psk", 32));
 
-export interface MeshMember { dev: string; name: string; caps: string[]; role?: string; near?: boolean }
+/**
+ * A connected member. `name` is what it advertises about itself (for display: any member can set any name); `credName`
+ * (5.2) is the name in its credential, signed by the founder and unique in the mesh - the one to address or trust it by.
+ */
+export interface MeshMember { dev: string; name: string; credName: string; caps: string[]; role?: string; near?: boolean }
 
 interface MeshState {
   v: 1;
@@ -300,6 +304,8 @@ export class Mesh {
     this.node = new PeerNode({
       privateBeacon: true,
       reconnect: true,
+      // 5.2: the private hello by default: the credential never travels in the clear (peers from 3.6 on answer it)
+      privateHello: true,
       // 5.1 (hideIdentity): hs3 with the mesh's key, and the keys of the invites still open (their guests join with them)
       ...((o.hideIdentity ?? st.hide) ? { privateHello: true, psk: { mine: () => meshPsk(this.st.secret), keys: () => { this.syncForKeys(); return [meshPsk(this.st.secret), ...this.st.invites.filter((i) => i.psk && i.exp > Date.now() && !this.used.has(i.dev)).map((i) => fromB64url(i.psk!))]; }, required: true } } : {}),
       ...o.node,
@@ -591,7 +597,7 @@ export class Mesh {
   members(): MeshMember[] {
     return this.node.peers().filter((p) => p.name !== INVITE_NAME).map((p) => {
       const ad = this.ads.get(p.dev);
-      return { dev: p.dev, name: ad?.name ?? p.name, caps: ad?.caps ?? [], ...(ad?.role ? { role: ad.role } : {}), ...(p.near ? { near: true } : {}) };
+      return { dev: p.dev, name: ad?.name ?? p.name, credName: p.name, caps: ad?.caps ?? [], ...(ad?.role ? { role: ad.role } : {}), ...(p.near ? { near: true } : {}) };
     });
   }
 
@@ -607,7 +613,9 @@ export class Mesh {
     this.ads.set(p.dev, { name: cleanName(m.n, p.name), caps: cleanCaps(m.c), ...(typeof m.r === "string" ? { role: cleanName(m.r, "") } : {}) });
     let changed = false;
     if (this.st.known[p.dev] === undefined) { this.st.known[p.dev] = p.name; changed = true; }
-    for (const d of m.k as unknown[]) if (typeof d === "string" && d.length < 64 && d !== this.dev && this.st.known[d] === undefined && Object.keys(this.st.known).length < MAX_KNOWN && !this.st.revoked.includes(d)) { this.st.known[d] = ""; changed = true; }
+    // 5.2: the list of members is taken from the founder only, and only device keys: any member could fill it with 256
+    // made-up ids, pushing real ones out and keeping this device waiting in 256 relay rooms
+    if (p.dev === this.st.founder) for (const d of m.k as unknown[]) if (isKey(d) && d !== this.dev && this.st.known[d] === undefined && Object.keys(this.st.known).length < MAX_KNOWN && !this.st.revoked.includes(d)) { this.st.known[d] = ""; changed = true; }
     // revocations count only from the founder
     if (p.dev === this.st.founder && Array.isArray(m.rv) && this.applyRevoked(m.rv.filter((d): d is string => typeof d === "string" && d.length < 64))) changed = true;
     // 5.0: the founder-signed list, from any member (it travels member to member)
@@ -654,13 +662,24 @@ export class Mesh {
   serve(method: string, check: (body: unknown) => boolean, fn: (member: MeshMember, body: unknown) => unknown) {
     this.node.serve(method, check, (p, b) => {
       if (p.name === INVITE_NAME) throw new HromadaError("refused");
-      return fn(this.members().find((m) => m.dev === p.dev) ?? { dev: p.dev, name: p.name, caps: [] }, b);
+      return fn(this.members().find((m) => m.dev === p.dev) ?? { dev: p.dev, name: p.name, credName: p.name, caps: [] }, b);
     });
   }
 
   /** Calls a member by device id or by name. */
+  /**
+   * 5.2: the connected member a target names: its device id, or the name in its credential (several devices with one
+   * credential name are the identities of one device; the least busy is taken). Never by an advertised name.
+   */
+  member(target: string): MeshMember | undefined {
+    const all = this.members(), byDev = all.find((m) => m.dev === target);
+    if (byDev) return byDev;
+    return all.filter((m) => m.credName === target).sort((a, b) => (this.busy.get(a.dev) ?? 0) - (this.busy.get(b.dev) ?? 0))[0];
+  }
+
   call(target: string, method: string, body: unknown = null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
-    const m = this.members().find((x) => x.dev === target) ?? this.members().find((x) => x.name === target);
+    // 5.2: a device id, or the name in a credential - never the name a member advertises, which another can take
+    const m = this.member(target);
     if (!m) return Promise.reject(new HromadaError("gone"));
     return this.counted(m.dev, () => this.node.call(m.dev, method, body, o));
   }
@@ -675,7 +694,7 @@ export class Mesh {
    * method, the next one. Waits up to `waitMs` (5 s) for such a member to be connected. Rejects `no_peer` when none is.
    */
   async callAny(sel: { cap?: string; name?: string }, method: string, body: unknown = null, o: { timeoutMs?: number; waitMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
-    const fits = (m: MeshMember) => (sel.cap === undefined || m.caps.includes(sel.cap)) && (sel.name === undefined || m.name === sel.name);
+    const fits = (m: MeshMember) => (sel.cap === undefined || m.caps.includes(sel.cap)) && (sel.name === undefined || m.credName === sel.name || m.dev === sel.name);
     const tried = new Set<string>(), t0 = Date.now(), waitMs = o.waitMs ?? 5000;
     let last: unknown = null;
     for (;;) {

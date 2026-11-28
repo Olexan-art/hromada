@@ -202,7 +202,8 @@ export interface DropResult { name: string; size: number; chunks: number; reused
 
 /** Drops `file` on a member (device id or name): only the chunks the member lacks travel. Rejects with a HromadaError. */
 export async function dropSend(mesh: Mesh, to: string, file: string, o: { name?: string; onProgress?: (p: { sentChunks: number; needChunks: number; sentBytes: number }) => void; timeoutMs?: number } = {}): Promise<DropResult> {
-  const m = mesh.members().find((x) => x.dev === to) ?? mesh.members().find((x) => x.name === to);
+  // 5.2: a device id or the name in a credential - never the name a member advertises about itself
+  const m = mesh.member(to);
   if (!m) throw new HromadaError("gone", `${to} is not connected`);
   const scan = await dropScan(file), name = o.name ?? basename(file);
   if (scan.chunks.length > MAX_CHUNKS) throw new HromadaError("too_large");

@@ -9,7 +9,7 @@
 // newline-delimited JSON-RPC, and nothing here reads it. Every member of the mesh may start an exposed server; `allow`
 // narrows that to some members.
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Mesh, MeshMember } from "./mesh.js";
@@ -90,6 +90,34 @@ export function exposeMcp(mesh: Mesh, o: ExposeOptions): () => void {
     mesh.advertise({ caps: mesh.caps.filter((c) => c !== "mcp:" + o.as) });
   };
 }
+/** 5.2: the pins, or null when the file exists but cannot be read (never mistaken for "no pins"). */
+function readPins(file: string): Record<string, string> | null {
+  let raw: string;
+  try { raw = readFileSync(file, "utf8"); } catch (e) { return (e as { code?: string }).code === "ENOENT" ? {} : null; }
+  try { const v: unknown = JSON.parse(raw); return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : null; } catch { return null; }
+}
+/** 5.2: adds a pin under a lock file, written whole (.tmp, then rename): bridges started at once never lose each other's. */
+function writePin(file: string, server: string, dev: string): boolean {
+  const lock = file + ".lock", t0 = Date.now();
+  for (;;) {
+    try { closeSync(openSync(lock, "wx", 0o600)); break; } catch {
+      try { if (Date.now() - statSync(lock).mtimeMs > 10_000) { unlinkSync(lock); continue; } } catch { continue; }
+      if (Date.now() - t0 > 3000) return false;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    const pins = readPins(file);
+    if (pins === null) return false;
+    if (Object.hasOwn(pins, server)) return pins[server] === dev; // another bridge pinned it first
+    const out = Object.assign(Object.create(null) as Record<string, string>, pins, { [server]: dev });
+    const tmp = file + ".tmp";
+    writeFileSync(tmp, JSON.stringify(out, null, 1), { mode: 0o600 });
+    renameSync(tmp, file);
+    return true;
+  } catch { return false; } finally { try { unlinkSync(lock); } catch { /* gone */ } }
+}
+
 type Exposed = { o: ExposeOptions; live: Set<ChildProcess>; owner: Map<ChildProcess, string> };
 const exposed = new WeakMap<Mesh, Map<string, Exposed>>();
 const MAX_UNREAD = 16 * 1024 * 1024;
@@ -117,7 +145,12 @@ export function killTree(c: ChildProcess) {
   if (c.exitCode !== null || c.signalCode !== null || c.pid === undefined) return;
   if (process.platform === "win32") {
     try { spawn("taskkill", ["/pid", String(c.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => c.kill()); } catch { c.kill(); }
-  } else { try { process.kill(-c.pid, "SIGTERM"); } catch { c.kill(); } }
+  } else {
+    const pid = c.pid;
+    try { process.kill(-pid, "SIGTERM"); } catch { c.kill(); }
+    // 5.2: a server that ignores SIGTERM does not stay: SIGKILL to the group 3 s later
+    setTimeout(() => { if (c.exitCode === null && c.signalCode === null) { try { process.kill(-pid, "SIGKILL"); } catch { c.kill("SIGKILL"); } } }, 3000).unref();
+  }
 }
 
 function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: PvStream, h: { head: Record<string, unknown>; rest: Buffer } | null) {
@@ -138,10 +171,19 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
   x.live.add(child); x.owner.set(child, dev);
   o.onSession?.({ member: who, event: "start" });
   child.stdin!.on("error", () => {});
-  if (h.rest.length) child.stdin!.write(h.rest);
   // 5.2: a member cannot make this process hold more than 16 MB its server has not read (it streamed gigabytes before)
-  s.on("data", (d: Buffer) => { if (child.stdin!.writableLength > MAX_UNREAD) { o.onSession?.({ member: who, event: "refused" }); s.end(); killTree(child); return; } child.stdin!.write(d); });
-  s.on("end", () => { child.stdin!.end(); setTimeout(() => killTree(child), 2000).unref(); });
+  const feed = (d: Buffer) => {
+    if (child.stdin!.writableLength + d.length > MAX_UNREAD) { o.onSession?.({ member: who, event: "refused" }); if (!s.ended) s.end(); killTree(child); return; }
+    child.stdin!.write(d);
+  };
+  if (h.rest.length) feed(h.rest);
+  s.on("data", feed);
+  // the client closed its side: 2 s for the server to finish; the member gone or revoked: at once
+  s.on("end", () => {
+    child.stdin!.end();
+    const here = mesh.node.peers().some((p) => p.dev === dev);
+    if (here) setTimeout(() => killTree(child), 2000).unref(); else killTree(child);
+  });
   into(child.stdout!, s);
   child.stderr!.on("data", (d: Buffer) => o.stderr?.write(d));
   const done = (code: number | null) => { x.owner.delete(child); if (!x.live.delete(child)) return; o.onSession?.({ member: who, event: "end", code }); if (!s.ended) s.end(); };
@@ -184,9 +226,12 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   // member can advertise any cap and any name, and would have received the client's whole session (and could answer
   // with tools of its own). The credential's name (signed by the founder) or the device id choose; one device or none.
   const pinFile = join(mesh.dir, "mcp-pins.json");
-  let pins: Record<string, string> = {};
-  try { pins = JSON.parse(readFileSync(pinFile, "utf8")) as Record<string, string>; } catch { /* none yet */ }
-  const pinned = o.repin ? undefined : pins[o.server];
+  const pins = readPins(pinFile);
+  if (pins === null) throw new HromadaError("bad_state", `${pinFile} cannot be read: fix or remove it (a damaged pin file is never taken as "no pins")`);
+  const pinned = o.repin ? undefined : Object.hasOwn(pins, o.server) && typeof pins[o.server] === "string" ? pins[o.server] : undefined;
+  if (pinned && o.peer && o.peer !== pinned && mesh.node.peers().find((p) => p.dev === pinned)?.name !== o.peer) {
+    throw new HromadaError("refused", `${o.server} is pinned to another device (${pinned.slice(0, 8)}); --repin with --peer to change it`);
+  }
   const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
   const fits = (dev: string) => (pinned ? dev === pinned : !o.peer || dev === o.peer || credName(dev) === o.peer);
   const pick = () => [...new Set(mesh.members().filter((m) => m.caps.includes(cap) && fits(m.dev)).map((m) => m.dev))];
@@ -195,8 +240,8 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
   if (!found.length) throw new HromadaError("no_peer", pinned ? `the device ${o.server} is pinned to (${pinned.slice(0, 8)}) is not connected; --repin to use another` : `no member exposes ${o.server}`);
   if (found.length > 1) throw new HromadaError("ambiguous", `${found.length} devices expose ${o.server}: pass --peer with a device id or name`);
   const dev = found[0]!;
-  if (!pinned) { pins[o.server] = dev; try { writeFileSync(pinFile, JSON.stringify(pins, null, 1), { mode: 0o600 }); } catch { /* read-only: not pinned */ } }
-  o.onPeer?.({ dev, name: credName(dev), pinned: pinned ? "kept" : "new" });
+  const kept = pinned ? "kept" : writePin(pinFile, o.server, dev) ? "new" : "none";
+  o.onPeer?.({ dev, name: credName(dev), pinned: kept });
   const s = mesh.node.openStream(dev, MCP_KIND);
   s.write(Buffer.from(JSON.stringify({ mcp: o.server }) + "\n"));
   return new Promise((resolve) => {
@@ -204,7 +249,8 @@ export async function bridgeMcp(mesh: Mesh, o: BridgeOptions): Promise<{ code: "
     // 5.0: when the client's input ends, the answers still on their way are let in: the stream closes once the server
     // has been quiet for `drainMs` (1.5 s). Before, it closed at once and a piped one-shot request got no answer.
     const closeWhenQuiet = () => { if (quiet) clearTimeout(quiet); quiet = setTimeout(() => { if (!s.ended) s.end(); }, o.drainMs ?? 1500); };
-    s.on("data", (d: Buffer) => { output.write(d); if (closed) closeWhenQuiet(); });
+    // 5.2: what the server sends faster than the client reads is held up to 16 MB, then the session ends
+    s.on("data", (d: Buffer) => { if (output.writableLength > MAX_UNREAD) { if (!s.ended) s.end(); return; } output.write(d); if (closed) closeWhenQuiet(); });
     s.on("end", () => { if (quiet) clearTimeout(quiet); input.pause(); resolve({ code: closed ? "closed" : "ended" }); });
     input.on("end", () => { closed = true; closeWhenQuiet(); });
     into(input, s);

@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.2.0 - unreleased
+## 5.2.0 - 2026-11-28
 
 MCP security review (docs/AUDIT-5.0.md, section "MCP, 5.2"; `test/mcpsec.test.ts`):
 
@@ -18,6 +18,22 @@ MCP security review (docs/AUDIT-5.0.md, section "MCP, 5.2"; `test/mcpsec.test.ts
   plus the ones named with `--env KEY,KEY` / `envPass`; `env` still replaces the whole environment.
 - **A member cannot make the exposing process hold unread input**: more than 16 MB its server has not read ends the
   session (it could stream gigabytes into memory). Sessions per member: 4 (`maxSessionsPerMember`), of 8 per server.
+- The pin file is written whole under a lock (bridges an AI client starts at once never lose each other's pins); a
+  damaged one is an error (`bad_state`), never taken as "no pins"; `--peer` against a pin is refused without `--repin`;
+  server names such as `toString` are plain names. The bridge holds at most 16 MB the client has not read; the server's
+  input counts what is about to be written. A server that ignores SIGTERM gets SIGKILL 3 s later; when the member
+  leaves or is revoked its sessions' servers end at once (not 2 s later).
+
+Second review before the release (`test/review52.test.ts`):
+
+- `mesh.call`, `callAny({ name })` and `dropSend` address a member by device id or the name in its credential, never
+  the name it advertises (a member calling itself "laptop" could receive what was meant for the laptop). New
+  `Mesh.member(target)` and `MeshMember.credName`; `name` stays the advertised one, for display.
+- **The private hello is on by default** in hromada/mesh: credentials never travel in the clear (peers from 3.6 answer
+  it). `--hide-identity` on the command line (`hideIdentity`).
+- The list of known members is taken from the founder only, and only device keys (any member could fill it with 256
+  made-up ids and keep a device waiting in 256 relay rooms).
+- A relay keeps one address to 64 clients and 16 waiting rooms (`perAddress`): one host could hold all 1000 rooms.
 
 ## 5.1.0 - 2026-11-28
 
