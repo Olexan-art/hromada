@@ -3,6 +3,16 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.0.1 - 2026-11-28
+
+- The package is lighter: no source maps (they pointed at `src/`, which the package does not ship) - 48 files instead
+  of 86, about 40 % less to unpack.
+- `dist/cli.js` is executable in the package (published from GitHub Actions on Linux, with provenance).
+- README links are absolute, so they work on npmjs.com too.
+- `hromada members` prints to stdout (it can be piped); `hromada revoke` says what 5.0 does (disconnected at once, the
+  signed list reaches every member).
+- Docs name the sister library `@hromada/recpack`.
+
 ## 5.0.0 - 2026-11-28 (the first public release)
 
 - The package is **hromada** (it was pvlink, never published): `npm i hromada`, the command `hromada` (`hromada init`,

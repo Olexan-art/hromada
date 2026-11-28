@@ -7,7 +7,7 @@
 //   on the laptop (once):                     hromada join hromada://...  --name laptop
 //   in the AI client's MCP config:            command "npx", args ["hromada", "mcp", "bridge", "--server", "files"]
 //
-// stdout belongs to MCP in `bridge`: everything this tool says goes to stderr (`invite` prints the invite on stdout).
+// stdout belongs to MCP in `bridge`: messages go to stderr; results go to stdout (`invite`, `members`, `--version`).
 import os from "node:os";
 import { join } from "node:path";
 import { bridgeMcp, exposeMcp } from "./mcp.js";
@@ -95,7 +95,7 @@ async function main() {
     case "members": {
       const m = await createMesh(side);
       await new Promise((r) => setTimeout(r, 3000));
-      for (const x of m.members()) say(`${x.name}\t${x.caps.join(",")}\t${x.near ? "lan" : "remote"}`);
+      for (const x of m.members()) process.stdout.write(`${x.name}\t${x.caps.join(",")}\t${x.near ? "lan" : "remote"}\n`);
       if (!m.members().length) say("nobody connected");
       await m.stop();
       return;
@@ -113,7 +113,7 @@ async function main() {
       try {
         await new Promise((r) => setTimeout(r, 1500)); // the main process (if one runs) is met first
         await m.revoke(target);
-        say(`revoked ${target}: members drop it as they meet the founder`);
+        say(`revoked ${target}: disconnected now; the signed list reaches every member through the others`);
       } finally { await m.stop(); }
       return;
     }

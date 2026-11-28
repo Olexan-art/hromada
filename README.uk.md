@@ -2,7 +2,7 @@
 
 **Зашифрована P2P-мережа без сервера для Node.js та AI-агентів.**
 
-[English](README.md) · Українська
+[English](https://github.com/Olexan-art/hromada/blob/main/README.md) · Українська
 
 Ваш ноутбук, машина з GPU і Raspberry Pi знаходять одне одного (у локальній мережі, через пробиття NAT або через
 relay), доводять, хто вони, і спілкуються з наскрізним шифруванням: виклики, стріми, файли. Без вашого сервера, без
@@ -88,8 +88,8 @@ npx hromada join hromada://... --name laptop
 | `hromada/testing` | `testDevice`, `ISSUER_PUB`, `issue`, `memoryPair`: для ваших власних тестів |
 
 Кожна помилка має стабільний `code` і `hint` з порадою, що робити (`ERROR_HINTS`). Для агентів і LLM:
-[AGENTS.md](AGENTS.md) і [llms.txt](llms.txt). Мережевий протокол: [PROTOCOL.md](PROTOCOL.md). Модель загроз і ліміти:
-[SECURITY.md](SECURITY.md), останній аудит: [docs/AUDIT-5.0.md](docs/AUDIT-5.0.md). Зміни: [CHANGELOG.md](CHANGELOG.md).
+[AGENTS.md](https://github.com/Olexan-art/hromada/blob/main/AGENTS.md) і [llms.txt](https://github.com/Olexan-art/hromada/blob/main/llms.txt). Мережевий протокол: [PROTOCOL.md](https://github.com/Olexan-art/hromada/blob/main/PROTOCOL.md). Модель загроз і ліміти:
+[SECURITY.md](https://github.com/Olexan-art/hromada/blob/main/SECURITY.md), останній аудит: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/main/docs/AUDIT-5.0.md). Зміни: [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
 Ці документи — англійською.
 
 ## Розробка

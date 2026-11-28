@@ -3,11 +3,11 @@
 **Zero-server encrypted P2P mesh for Node.js & AI agents.**
 
 [![npm](https://img.shields.io/npm/v/hromada)](https://www.npmjs.com/package/hromada)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](package.json)
-[![deps](https://img.shields.io/badge/dependencies-3%20(%40noble)-brightgreen)](package.json)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/hromada/blob/main/LICENSE)
+[![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/hromada/blob/main/package.json)
+[![deps](https://img.shields.io/badge/dependencies-3%20(%40noble)-brightgreen)](https://github.com/Olexan-art/hromada/blob/main/package.json)
 
-English · [Українська](README.uk.md)
+English · [Українська](https://github.com/Olexan-art/hromada/blob/main/README.uk.md)
 
 Your laptop, your GPU box and your Raspberry Pi find each other (LAN, NAT holepunching or a relay), prove who they are,
 and talk end-to-end encrypted: calls, streams, files. No server of yours, no open port, no tunnel service, no account.
@@ -90,9 +90,9 @@ encrypts only its own half, so the network is usually the limit.
 | `hromada/hyperswarm` | `SwarmLink`, `swarmTopic`, `privateTopic` (needs the optional `hyperswarm`) |
 | `hromada/testing` | `testDevice`, `ISSUER_PUB`, `issue`, `memoryPair` - for your own tests |
 
-Every error has a stable `code` and a `hint` saying what to do (`ERROR_HINTS`). For agents and LLMs: [AGENTS.md](AGENTS.md)
-and [llms.txt](llms.txt). The wire protocol: [PROTOCOL.md](PROTOCOL.md). Threat model and limits: [SECURITY.md](SECURITY.md),
-the last review: [docs/AUDIT-5.0.md](docs/AUDIT-5.0.md). Changes: [CHANGELOG.md](CHANGELOG.md).
+Every error has a stable `code` and a `hint` saying what to do (`ERROR_HINTS`). For agents and LLMs: [AGENTS.md](https://github.com/Olexan-art/hromada/blob/main/AGENTS.md)
+and [llms.txt](https://github.com/Olexan-art/hromada/blob/main/llms.txt). The wire protocol: [PROTOCOL.md](https://github.com/Olexan-art/hromada/blob/main/PROTOCOL.md). Threat model and limits: [SECURITY.md](https://github.com/Olexan-art/hromada/blob/main/SECURITY.md),
+the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/main/docs/AUDIT-5.0.md). Changes: [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
 
 ## Develop
 
