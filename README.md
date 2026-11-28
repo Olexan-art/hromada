@@ -7,6 +7,8 @@
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](package.json)
 [![deps](https://img.shields.io/badge/dependencies-3%20(%40noble)-brightgreen)](package.json)
 
+English · [Українська](README.uk.md)
+
 Your laptop, your GPU box and your Raspberry Pi find each other (LAN, NAT holepunching or a relay), prove who they are,
 and talk end-to-end encrypted: calls, streams, files. No server of yours, no open port, no tunnel service, no account.
 
@@ -95,7 +97,7 @@ the last review: [docs/AUDIT-5.0.md](docs/AUDIT-5.0.md). Changes: [CHANGELOG.md]
 ## Develop
 
 ```sh
-npm ci && npm test        # 69 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 70 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only
