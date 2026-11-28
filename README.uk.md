@@ -8,6 +8,11 @@
 relay), доводять, хто вони, і спілкуються з наскрізним шифруванням: виклики, стріми, файли. Без вашого сервера, без
 відкритого порту, без тунельного сервісу, без акаунта.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-two-computers-dark.gif">
+  <img alt="Два комп'ютери: hromada init і invite на gpu-box, join, members і top на ноутбуці" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-two-computers-light.gif">
+</picture>
+
 ```ts
 import { createMesh, joinMesh } from "hromada/mesh";
 const home = await createMesh({ dir: "./mesh", name: "laptop" });              // заснувати мережу (ключі створюються самі)
@@ -18,6 +23,8 @@ const answer = await home.callAny({ cap: "gpu" }, "infer", { prompt: "hi" }); //
 ```
 
 ## Локальний MCP-сервер з іншого комп'ютера
+
+<img alt="hromada mcp expose на gpu-box; AI-клієнт ноутбука звертається до нього через hromada mcp bridge" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-mcp.gif">
 
 ```sh
 # на комп'ютері, де є MCP-сервер
