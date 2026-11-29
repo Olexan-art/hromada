@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.5.0 - unreleased
+## 5.5.0 - 2026-11-29
 
 Speed (wave 1). Measured on one Windows machine over loopback, before -> after:
 
