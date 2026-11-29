@@ -25,6 +25,9 @@ console.log(answer);                                                           /
 await gpu.stop(); await home.stop();
 ```
 
+**Приклади, які можна запустити:** [examples/](examples/) - домашня GPU з ноутбука, файл, де передається лише змінене,
+воркери, що підстраховують один одного, повідомлення «білд готовий»; кожен - ціла програма на 20-30 рядків.
+
 ## Локальний MCP-сервер з іншого комп'ютера
 
 <img alt="hromada mcp expose на gpu-box; AI-клієнт ноутбука звертається до нього через hromada mcp bridge" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-mcp.gif">

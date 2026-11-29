@@ -29,6 +29,9 @@ console.log(answer);                                                           /
 await gpu.stop(); await home.stop();
 ```
 
+**Examples you can run:** [examples/](examples/) - a home GPU used from a laptop, a file where only the changes travel,
+workers that cover for each other, a "build done" message; each a whole program of 20-30 lines (`node examples/02-home-gpu-ollama.mjs`).
+
 ## Use a local MCP server from another computer
 
 <img alt="hromada mcp expose on gpu-box; the laptop's AI client reaches it through hromada mcp bridge" src="https://raw.githubusercontent.com/Olexan-art/hromada/main/docs/demo-mcp.gif">
@@ -117,7 +120,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 135 tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 139 tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only
