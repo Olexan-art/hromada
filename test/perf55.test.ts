@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createMesh, dialStaggered, joinMesh, type Mesh } from "../src/mesh.js";
-import { DROP_READ_GROUP, dropGroups, dropReceive, dropSend } from "../src/drop.js";
+import { DROP_READ_GROUP, dropGroups, dropReceive, dropSend, writeAt } from "../src/drop.js";
 
 const until = async (f: () => boolean, ms = 5000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 10)); return f(); };
 const fast = { discoveryPort: 0, node: { timings: { pingMs: 200, silentMs: 2000 } } };
@@ -96,5 +96,31 @@ test("a receiver slower than its sender holds the connection: the transfer slows
   try { await dropSend(A, "nas", src, { timeoutMs: 60_000 }); } finally { proto.write = real; }
   assert.deepEqual(readFileSync(join(d, "inbox", "v.bin")), readFileSync(src));
   assert.deepEqual(got, ["v.bin:true"]);
+  assert.equal(A.members().length, 1, "the connection stayed up");
+});
+
+test("writeAt: a short write goes on from where it stopped; a write that takes nothing is an error", async () => {
+  const out = Buffer.alloc(20); let calls = 0;
+  const fh = { write: async (b: Buffer, o: number, l: number, p: number) => { calls++; const n = Math.min(l, 3); b.copy(out, p, o, o + n); return { bytesWritten: n }; } };
+  await writeAt(fh, Buffer.from("0123456789"), 5);
+  assert.equal(out.subarray(5, 15).toString(), "0123456789");
+  assert.equal(calls, 4);
+  await assert.rejects(writeAt({ write: async () => ({ bytesWritten: 0 }) }, Buffer.from("x"), 0), /io/);
+});
+
+test("a disk error on the receiver releases the hold: the connection carries the next transfer", async (t) => {
+  const d = tmp(t), { A, got } = await pair(t, d, { maxInFlight: 2 * 1024 * 1024 });
+  const src = join(d, "v.bin"); writeFileSync(src, randomBytes(16 * 1024 * 1024));
+  const probe = await open(src, "r"), proto = Object.getPrototypeOf(probe) as { write: (...a: unknown[]) => Promise<unknown> }; await probe.close();
+  const real = proto.write;
+  // the receiver's disk fails slowly, so the queue fills and the connection is held
+  proto.write = async () => { await new Promise((r) => setTimeout(r, 4)); throw Object.assign(new Error("disk"), { code: "EIO" }); };
+  const within = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<never>((_, j) => setTimeout(() => j(new Error(`stuck for ${ms} ms: the connection is still held`)), ms).unref())]);
+  try { await within(dropSend(A, "nas", src, { timeoutMs: 20_000 }).catch(() => null), 15_000); } finally { proto.write = real; }
+  assert.ok(await until(() => got.length === 1, 10_000), "the failed transfer is reported");
+  assert.equal(got[0]!.split(":")[1], "false");
+  writeFileSync(src, randomBytes(4 * 1024 * 1024));
+  await within(dropSend(A, "nas", src, { timeoutMs: 20_000 }), 15_000);
+  assert.deepEqual(readFileSync(join(d, "inbox", "v.bin")), readFileSync(src));
   assert.equal(A.members().length, 1, "the connection stayed up");
 });

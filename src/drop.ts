@@ -64,6 +64,19 @@ export interface DropReceiveOptions {
   onFile?: (e: { name: string; from: string; ok: boolean; code?: string; size: number; chunks: number; reused: number }) => void;
 }
 
+/**
+ * 5.5: a buffer written whole at a position: a short write goes on from where it stopped, a write that takes nothing is
+ * an error (a full disk), so a chunk is never counted as written when only part of it is.
+ * @internal exported for the tests
+ */
+export async function writeAt(fh: { write: (b: Buffer, o: number, l: number, p: number) => Promise<{ bytesWritten: number }> }, b: Buffer, pos: number): Promise<void> {
+  for (let done = 0; done < b.length;) {
+    const { bytesWritten } = await fh.write(b, done, b.length - done, pos + done);
+    if (bytesWritten <= 0) throw new HromadaError("io");
+    done += bytesWritten;
+  }
+}
+
 interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }>; /** 5.4: pvm-drop-done is under way */ finishing?: boolean; /** 5.5: the stream was closed at the in-flight limit */ cut?: boolean }
 
 /**
@@ -137,7 +150,7 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
           if (need.has(i)) continue;
           const src = have.get(chunks[i]![1])!, buf = Buffer.allocUnsafe(src.len);
           await old.read(buf, 0, src.len, src.off);
-          await x.fh.write(buf, 0, src.len, offs[i]);
+          await writeAt(x.fh, buf, offs[i]!);
         }
       } finally { await old.close(); }
       return true;
@@ -177,7 +190,8 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
         if (inFlight + len > maxInFlight) { x.cut = true; s.end(); return; }
         x.need.delete(idx);
         inFlight += len;
-        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } finally { inFlight -= len; release(); } });
+        // 5.5: the count comes down for every queued chunk, a failed one's too, so a disk error never leaves the connection held
+        writing = writing.then(async (ok) => { try { if (!ok) return false; await writeAt(x.fh, data, x.offs[idx]!); x.got++; return true; } catch { return false; } finally { inFlight -= len; release(); } });
         hold();
       }
     });

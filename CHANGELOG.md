@@ -20,6 +20,10 @@ Speed (wave 1). Measured on one Windows machine over loopback, before -> after:
   transfer slows down instead of being cut at 16 MB. Without it the faster reads above were cut on this machine
   already. `Conn.hold()` / `release()` (the silence limit does not count while held). A stream closed at the limit
   reports `cut` even when the sender asks before it saw the close.
+- **A disk error on the receiver no longer leaves the connection held.** After a failed write the chunks queued behind
+  it did not count themselves out of the in-flight total, so the hold was never released and the connection stopped
+  reading until the stream ended (which, with the sender waiting, it did not). Every queued chunk now counts down, failed
+  or not. Chunks are written whole: a short write goes on from where it stopped, a write that takes nothing is `io`.
 
 ## 5.4.1 - 2026-11-29
 
