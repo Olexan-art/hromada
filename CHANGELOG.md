@@ -3,6 +3,12 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.6.0 - 2026-11-29
+
+- `mesh.onMembers(fn)`: a listener for members coming and going, any number of them, added and removed at any time
+  (the `onMembers` option takes one, fixed when the mesh is opened). For libraries that work on a mesh someone else
+  opened, such as [@hromada/sync](https://github.com/Olexan-art/sync). Nothing on the wire changes.
+
 ## 5.5.0 - 2026-11-29
 
 Speed (wave 1). Measured on one Windows machine over loopback, before -> after:

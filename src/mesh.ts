@@ -655,7 +655,7 @@ export class Mesh {
     if (m.rl !== undefined && this.heardRevocations(m.rl)) changed = true;
     if (changed) { this.persist(); this.broadcastAd(); }
     this.lobbyAll();
-    this.o.onMembers?.(this.members());
+    this.membersChanged();
   }
 
   private peersChanged(ps: PeerInfo[]) {
@@ -663,7 +663,30 @@ export class Mesh {
     for (const p of ps) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-ad", this.adBody(!this.ads.has(p.dev)));
     for (const dev of [...this.ads.keys()]) if (!ps.some((p) => p.dev === dev)) this.ads.delete(dev);
     this.lobbyAll();
-    this.o.onMembers?.(this.members());
+    this.membersChanged();
+  }
+
+  private memberListeners = new Set<(members: MeshMember[]) => void>();
+  private membersChanged() {
+    const list = this.members();
+    this.o.onMembers?.(list);
+    for (const fn of this.memberListeners) {
+      try {
+        fn(list);
+      } catch {
+        // a listener's mistake is its own: the mesh goes on
+      }
+    }
+  }
+
+  /**
+   * 5.6: calls `fn` with the members whenever one comes or goes (as the `onMembers` option does, but any number of
+   * listeners, added and removed at any time - for libraries built on a mesh someone else opened). Returns a function
+   * that removes the listener.
+   */
+  onMembers(fn: (members: MeshMember[]) => void): () => void {
+    this.memberListeners.add(fn);
+    return () => this.memberListeners.delete(fn);
   }
 
   // ---------- the relay: a room for every member met and not connected ----------
