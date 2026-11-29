@@ -64,12 +64,13 @@ export interface DropReceiveOptions {
   onFile?: (e: { name: string; from: string; ok: boolean; code?: string; size: number; chunks: number; reused: number }) => void;
 }
 
-interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }>; /** 5.4: pvm-drop-done is under way */ finishing?: boolean }
+interface Incoming { id: number; dev: string; who: string; name: string; path: string; part: string; size: number; sha256: string; chunks: Array<[number, string]>; offs: number[]; need: Set<number>; got: number; reused: number; fh: Awaited<ReturnType<typeof open>>; ready: Promise<boolean>; streamed: boolean; last: number; done?: Promise<{ ok: boolean; code?: string }>; /** 5.4: pvm-drop-done is under way */ finishing?: boolean; /** 5.5: the stream was closed at the in-flight limit */ cut?: boolean }
 
 /**
  * 5.4: chunks checked but not yet written to disk, per stream, at most this many bytes; past it the stream is closed
- * and the transfer ends as "cut". A stream has no backpressure towards its sender, so a sender faster than the disk (or a
- * hostile one) grew this queue without a limit.
+ * and the transfer ends as "cut". 5.5: past half of it the connection is held (nothing more is read: the sender waits,
+ * TCP backpressure) until the disk is down to an eighth, so a sender faster than the disk slows down instead of being
+ * cut; the limit stays for what no hold can stop.
  */
 export const DROP_MAX_INFLIGHT = 16 * 1024 * 1024;
 
@@ -146,8 +147,12 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
   });
 
   mesh.node.onStream("pvm-drop", (peer, s: PvStream) => {
-    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true), inFlight = 0;
+    let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true), inFlight = 0, held = false;
     const maxInFlight = o.maxInFlight ?? DROP_MAX_INFLIGHT;
+    // 5.5: backpressure - held past half the limit, released at an eighth (and always when the stream ends)
+    const hold = () => { if (!held && inFlight > maxInFlight / 2) { held = true; s.conn.hold(); } };
+    const release = (all = false) => { if (held && (all || inFlight <= maxInFlight / 8)) { held = false; s.conn.release(); } };
+    s.on("end", () => release(true));
     // 5.1: the header line comes within 10 s, or the stream is closed
     const headTimer = setTimeout(() => { if (!head) s.end(); }, 10_000); headTimer.unref?.();
     s.on("data", (d: Buffer) => {
@@ -169,10 +174,11 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
         const data = Buffer.from(buf.subarray(8, 8 + len)); buf = buf.subarray(8 + len);
         if (createHash("sha256").update(data).digest("hex") !== x.chunks[idx]![1]) { s.end(); return; }
         // 5.4: what waits for the disk is bounded
-        if (inFlight + len > maxInFlight) { s.end(); return; }
+        if (inFlight + len > maxInFlight) { x.cut = true; s.end(); return; }
         x.need.delete(idx);
         inFlight += len;
-        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } finally { inFlight -= len; } });
+        writing = writing.then(async (ok) => { if (!ok) return false; try { await x.fh.write(data, 0, len, x.offs[idx]); x.got++; return true; } catch { return false; } finally { inFlight -= len; release(); } });
+        hold();
       }
     });
     s.on("end", () => {
@@ -197,6 +203,7 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
       if (!(await x.ready)) return await fail("io");
       for (let t = 0; t < 600 && !x.done; t++) await new Promise((r) => setTimeout(r, 50)); // the stream's last bytes
       const d = await x.done;
+      if (x.cut) return await fail("cut"); // 5.5: said as it is, even when the sender asks before it saw the stream close
       if (!d?.ok) return await fail(d?.code ?? "missing");
       if (x.need.size) return await fail("missing");
       live.delete(x.id);
@@ -224,6 +231,26 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
 
 // ---------- sending ----------
 
+/** 5.5: the most bytes one read takes for neighbouring chunks (4 MiB). */
+export const DROP_READ_GROUP = 4 * 1024 * 1024;
+/**
+ * 5.5: the needed chunks as runs of neighbours in the file (each starts where the one before ended), a run at most
+ * DROP_READ_GROUP bytes (one chunk larger than that is a run of its own).
+ * @internal exported for the tests
+ */
+export function dropGroups(need: readonly number[], chunks: readonly { off: number; len: number }[]): number[][] {
+  const out: number[][] = [];
+  let run: number[] = [], bytes = 0;
+  for (const i of need) {
+    const c = chunks[i]!, last = run.length ? chunks[run[run.length - 1]!]! : null;
+    if (last && last.off + last.len === c.off && bytes + c.len <= DROP_READ_GROUP) { run.push(i); bytes += c.len; continue; }
+    if (run.length) out.push(run);
+    run = [i]; bytes = c.len;
+  }
+  if (run.length) out.push(run);
+  return out;
+}
+
 export interface DropResult { name: string; size: number; chunks: number; reused: number; sentBytes: number }
 
 /** Drops `file` on a member (device id or name): only the chunks the member lacks travel. Rejects with a HromadaError. */
@@ -241,14 +268,17 @@ export async function dropSend(mesh: Mesh, to: string, file: string, o: { name?:
     s.write(Buffer.from(JSON.stringify({ drop: offer.id }) + "\n"));
     const fh = await open(file, "r");
     try {
-      for (const i of need) {
-        const c = scan.chunks[i]!, rec = Buffer.allocUnsafe(8 + c.len);
-        rec.writeUInt32BE(i, 0); rec.writeUInt32BE(c.len, 4);
-        await fh.read(rec, 8, c.len, c.off);
+      // 5.5: chunks next to each other in the file are read at once (up to DROP_READ_GROUP), scattered ones each alone -
+      // nothing is read that is not sent; a read is repeated until it has every byte it asked for
+      for (const group of dropGroups(need, scan.chunks)) {
+        const first = scan.chunks[group[0]!]!, len = group.reduce((n, i) => n + scan.chunks[i]!.len, 0), data = Buffer.allocUnsafe(len);
+        for (let got = 0; got < len;) { const { bytesRead } = await fh.read(data, got, len - got, first.off + got); if (!bytesRead) throw new HromadaError("failed", "the file changed while it was sent"); got += bytesRead; }
+        const out = Buffer.allocUnsafe(len + 8 * group.length);
+        let at = 0, from = 0;
+        for (const i of group) { const c = scan.chunks[i]!; out.writeUInt32BE(i, at); out.writeUInt32BE(c.len, at + 4); data.copy(out, at + 8, from, from + c.len); at += 8 + c.len; from += c.len; }
         if (s.ended) throw new HromadaError("gone", "the transfer was cut");
-        if (!s.write(rec)) await new Promise<void>((r) => s.once("drain", () => r()));
-        sentBytes += c.len; sentChunks++;
-        o.onProgress?.({ sentChunks, needChunks: need.length, sentBytes });
+        if (!s.write(out)) await new Promise<void>((r) => s.once("drain", () => r()));
+        for (const i of group) { sentBytes += scan.chunks[i]!.len; sentChunks++; o.onProgress?.({ sentChunks, needChunks: need.length, sentBytes }); }
       }
     } finally { await fh.close(); }
     s.end();

@@ -425,15 +425,13 @@ export class Mesh {
     if (this.slot === 0 && this.st.issuerSeed && this.st.revoked.length && !this.st.revSigned) { this.signRevocations(); this.persist(); }
     // a second process of this computer: the main one listens on the kept port
     if (this.slot !== 0 && this.st.port) void this.node.connect("127.0.0.1", this.st.port);
-    // the founder at its addresses: one at a time, until one answers (they are often one computer's several addresses;
-    // dialled at once, every one that answered was a duplicate connection)
-    for (const [dev, list] of Object.entries(this.st.addrs)) if (dev !== this.dev) void (async () => {
-      for (const a of new Set(list)) {
-        if (!this.alive || this.node.peers().some((p) => p.dev === dev)) return;
-        const i = a.lastIndexOf(":");
-        if ((await this.node.connect(a.slice(0, i), Number(a.slice(i + 1))))?.dev === dev) return;
-      }
-    })();
+    // the founder at its addresses, staggered (5.5): the next when one fails or is slow, two at most at once (they are often
+    // one computer's several addresses; dialled all at once, every one that answered was a duplicate connection)
+    for (const [dev, list] of Object.entries(this.st.addrs)) if (dev !== this.dev) {
+      // 2 s between starts: a handshake on a busy machine fits in it (a second dial to the same computer would be a duplicate
+      // connection, and a stream on the one closed is lost); a silent address costs 2 s instead of 10
+      void dialStaggered(list, (h, p, ms) => this.node.connect(h, p, ms), { done: () => !this.alive || this.node.peers().some((p) => p.dev === dev), until: Date.now() + 60_000, gapMs: 2000 });
+    }
     if (this.o.dht) {
       const { SwarmLink, privateTopic } = await import("./swarm.js");
       const s = new SwarmLink(this.node, { ...(typeof this.o.dht === "object" ? this.o.dht : {}), topic: privateTopic("pvm:" + this.st.mesh, this.st.secret) });
@@ -757,6 +755,32 @@ export class Mesh {
   }
 }
 
+/**
+ * 5.5: addresses dialled staggered (as "happy eyeballs"): the next one starts when the one before fails or has not
+ * answered within `gapMs` (250 ms; joinMesh 500 ms, a member opening 2 s), two at most at once, until `done()` or `until`. One at a time, an address that took
+ * TCP and said nothing held the others back for its whole limit (10 s); all at once, every address that answered was a
+ * duplicate connection.
+ * @internal exported for the tests
+ */
+export async function dialStaggered(addrs: readonly string[], dial: (host: string, port: number, ms: number) => Promise<unknown>, o: { done: () => boolean; until: number; gapMs?: number; max?: number }): Promise<void> {
+  const gap = o.gapMs ?? 250, max = o.max ?? 2, queue = [...new Set(addrs)];
+  let running = 0;
+  await new Promise<void>((finish) => {
+    let wake: ReturnType<typeof setTimeout> | undefined;
+    const end = setTimeout(() => check(), Math.max(0, o.until - Date.now())); // the deadline, even while a dial still hangs
+    const check = () => { if (o.done() || Date.now() >= o.until || (!queue.length && !running)) { clearTimeout(wake); clearTimeout(end); finish(); return true; } return false; };
+    const next = () => {
+      if (check() || !queue.length || running >= max) return;
+      const a = queue.shift()!, i = a.lastIndexOf(":");
+      running++;
+      void dial(a.slice(0, i), Number(a.slice(i + 1)), Math.max(1, Math.min(10_000, o.until - Date.now()))).catch(() => null).then(() => { running--; next(); check(); });
+      clearTimeout(wake);
+      wake = setTimeout(next, gap); // no answer yet: the next address too
+    };
+    next();
+  });
+}
+
 /** Opens the mesh kept in `o.dir`, or founds a new one there (this device holds its issuer key and can invite). */
 export function createMesh(o: MeshOptions): Promise<Mesh> { return Mesh.open(o); }
 
@@ -786,8 +810,8 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     // the founder at the invite's addresses, through its relay, or on the local network (discovery), within `ms`
     const reach = async (ms: number) => {
       const until = Date.now() + ms;
-      // 5.4.1: each address gets what is left of the budget (10 s at most), the handshake included
-      for (const a of x.addrs) { if (here() || Date.now() >= until) break; const i = a.lastIndexOf(":"); await n.connect(a.slice(0, i), Number(a.slice(i + 1)), Math.min(10_000, until - Date.now())); }
+      // 5.4.1: each address gets what is left of the budget (10 s at most), the handshake included; 5.5: staggered
+      await dialStaggered(x.addrs, (h, p, ms) => n.connect(h, p, ms), { done: here, until, gapMs: 500 });
       if (!here() && x.relay && Date.now() < until) await relayDial(n, x.relay.host, x.relay.port, relayRoom(g.dev, founder, ""), Math.max(1000, until - Date.now()), x.relay.token ? { token: x.relay.token } : {});
       while (!here() && Date.now() < until) await new Promise((res) => setTimeout(res, 100));
     };

@@ -138,6 +138,19 @@ export class Conn {
   private native = false;
   private paused = false;
   /**
+   * 5.5: services that cannot keep up (drop's disk) hold the connection: nothing more is read from the socket or taken
+   * from what has come, so the peer's writes wait (TCP backpressure: its write() says false, it waits for drain) instead
+   * of piling up here. The silence limit does not count while held (this side is not reading the peer's pings).
+   */
+  private holds = 0;
+  hold() { if (this.holds++ === 0) this.sock.pause?.(); }
+  release() {
+    if (this.holds === 0 || --this.holds > 0 || this.ended) return;
+    this.lastRx = Math.max(this.lastRx, performance.now()); // the time held was not silence
+    if (!this.paused) this.sock.resume?.();
+    this.pump();
+  }
+  /**
    * 3.7: one key that both sides compute the same for this connection (their two challenges, sorted): when two
    * connections to one peer open at once, both sides keep the one with the smaller key and close the other.
    */
@@ -270,7 +283,7 @@ export class Conn {
     this.pumping = true;
     try {
       const t0 = performance.now();
-      while (this.have >= 4 && !this.ended) {
+      while (this.have >= 4 && !this.ended && !this.holds) {
         const h = this.peek(4), len = new DataView(h.buffer, h.byteOffset, 4).getUint32(0);
         if (len > (this.proved ? this.maxFrame : MAX_HELLO_FRAME)) return this.end("too_large");
         if (this.have < 4 + len) return;
@@ -281,7 +294,7 @@ export class Conn {
       }
     } catch { this.end("bad_frame"); } finally {
       this.pumping = false;
-      if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; this.sock.resume?.(); }
+      if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; if (!this.holds) this.sock.resume?.(); }
     }
   }
   /** 4.2: the first unread chunk's index (a head that moves instead of shift(), which copies the whole queue each time). */
@@ -371,6 +384,7 @@ export class Conn {
         const now = performance.now();
         if (now - lastTick > 2 * this.tm.pingMs) this.lastRx = Math.max(this.lastRx, now - this.tm.silentMs + 5000);
         lastTick = now;
+        if (this.holds) this.lastRx = now; // 5.5: held by a service: not reading is not silence
         if (now - this.lastRx > this.tm.silentMs) return this.end("timeout");
         // 3.7: a credential that expired, or was revoked, during the connection ends it
         if (this.now() >= this.peerExp) return this.end("expired");

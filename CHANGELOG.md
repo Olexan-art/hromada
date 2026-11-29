@@ -3,6 +3,24 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.5.0 - unreleased
+
+Speed (wave 1). Measured on one Windows machine over loopback, before -> after:
+
+- **Addresses are dialled staggered** (`joinMesh`, and a member opening its mesh): the next address when the one before
+  fails or has not answered in time (500 ms when joining, 2 s for a member), two at most at once, within the deadline. A
+  first address that took TCP and said nothing held the others back for 10 s: a join 10.3 s -> 0.8 s, a member meeting
+  the founder again 10.1 s -> 2.1 s. (Shorter gaps were tried: on a busy machine a second dial to the same computer
+  started before the first handshake ended, and the duplicate connection that closed took its streams with it.)
+- **`dropSend` reads neighbouring chunks at once** (up to 4 MiB a read; scattered chunks each alone, nothing read that
+  is not sent; a short read is read on). A 64 MB file: 886 reads -> 17 (the time over loopback, 1.9 s -> 1.3-1.8 s,
+  is mostly the receiver's disk).
+- **drop has backpressure.** A receiver whose disk is slower than its sender holds the connection past half its
+  in-flight limit (nothing more is read; the sender's writes wait, as TCP makes them) and lets go at an eighth: the
+  transfer slows down instead of being cut at 16 MB. Without it the faster reads above were cut on this machine
+  already. `Conn.hold()` / `release()` (the silence limit does not count while held). A stream closed at the limit
+  reports `cut` even when the sender asks before it saw the close.
+
 ## 5.4.1 - 2026-11-29
 
 - **`joinMesh({ timeoutMs })` bounds the whole join.** Each address got 10 s and the handshake its own limit, and the
