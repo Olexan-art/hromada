@@ -3,6 +3,14 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.6.1 - 2026-11-30
+
+- **A call could fail `gone` while the peer was there.** When both ends dial at once, one side could start a call on
+  the connection that then lost the tie to the other; the loser was ended at once and every call in flight on it, either
+  way, was rejected `gone` (seen as a rare failure of the examples on macOS). A duplicate is now retired: new calls
+  go over the connection kept, and the duplicate ends once nothing is in flight on it (at least 0.5 s, at most 10 s).
+  If the connection kept ends first, the retiring one takes its place back. Nothing on the wire changes.
+
 ## 5.6.0 - 2026-11-29
 
 - `mesh.onMembers(fn)`: a listener for members coming and going, any number of them, added and removed at any time

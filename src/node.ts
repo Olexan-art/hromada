@@ -17,6 +17,9 @@ import { SwarmFiles, type FileManifest, type SwarmFetchResult } from "./swarmfil
 import { type PvStream, Streams } from "./stream.js";
 import { HromadaError, LAN_DISCOVERY_PORT, LAN_PROTO, LINK_RANK, PROTO_CAPS, timingsOf, type Block, type FileResult, type LanCode, type LanOptions, type LanStats, type LinkType, type PeerInfo } from "./proto.js";
 
+/** 5.6.1: how long a duplicate connection stays for what is in flight on it (see retire). */
+const RETIRE_MS = 500, RETIRE_MAX_MS = 10_000;
+
 /** 5.0: one connected peer as a panel shows it: how it is reached and what went through the connection. Never an address. */
 export interface PeerLink { dev: string; name: string; link: LinkType; near: boolean; since: number; bytesIn: number; bytesOut: number; streams: number; proto: string[] }
 
@@ -188,10 +191,10 @@ export class PeerNode {
         // they never each close a different one and lose both. 5.0 (lk1 on both): first the better link - a direct
         // connection takes a relayed one's place - which both sides see alike, as both ends of a connection are one kind
         const ranked = old.proto.includes("lk1") && x.proto.includes("lk1") && LINK_RANK[old.link] !== LINK_RANK[x.link];
-        if (ranked ? LINK_RANK[old.link] > LINK_RANK[x.link] : old.tieKey <= x.tieKey) return x.end("duplicate");
+        if (ranked ? LINK_RANK[old.link] > LINK_RANK[x.link] : old.tieKey <= x.tieKey) return this.retire(x);
         // 4.3: the new one takes its place before the old one ends - ended first, the peer looked gone for a moment: its
         // calls were rejected `gone`, onPeers said it had left, and a reconnecting node dialled again (one more duplicate)
-        this.byDev.set(dev, x); old.end("duplicate");
+        this.byDev.set(dev, x); this.retire(old);
       }
       this.byDev.set(dev, x);
       if (x.proto.includes("kdf2")) this.opened.current++; else this.opened.legacy++;
@@ -213,7 +216,14 @@ export class PeerNode {
       this.conns.delete(x);
       if (code !== "closed" && code !== "duplicate") this.refuse(code);
       for (const k of Object.keys(this.totals) as Array<keyof typeof this.totals>) this.totals[k] += x.stat[k];
-      if (x.peer && this.byDev.get(x.peer.dev) === x) { this.byDev.delete(x.peer.dev); safely(() => this.o.onPeers?.(this.peers()), undefined); }
+      this.retiring.delete(x);
+      if (x.peer && this.byDev.get(x.peer.dev) === x) {
+        this.byDev.delete(x.peer.dev);
+        // 5.6.1: the one kept ended while a duplicate was still being retired: that one is open, so it takes the place back
+        const back = [...this.retiring].find((r) => r.open && r.peer?.dev === x.peer!.dev);
+        if (back) { this.retiring.delete(back); this.byDev.set(x.peer.dev, back); }
+        else safely(() => this.o.onPeers?.(this.peers()), undefined);
+      }
       const gone = !!x.peer && !this.byDev.has(x.peer.dev);
       this.files.connEnded(x, gone);
       this.swarm.connEnded(x); this.streams.connEnded(x);
@@ -224,6 +234,27 @@ export class PeerNode {
       this.connEnded(x, gone);
     };
     return c;
+  }
+
+  /**
+   * 5.6.1: a duplicate (two connections to one peer, see onReady) is retired, not ended at once. New calls already go over
+   * the one kept; calls on this one in either direction finish first - ended at once, the calls in flight on it were
+   * rejected `gone` while the peer was still there (both ends dial at once, one starts a call on the connection that loses
+   * the tie). It ends once nothing is in flight and RETIRE_MS has passed (a request already on its way lands), or at
+   * RETIRE_MAX_MS whatever is left. Both sides retire the same connection; nothing on the wire changes.
+   */
+  private readonly retiring = new Set<Conn>();
+  private readonly serving = new Map<Conn, number>();
+  private retire(x: Conn) {
+    this.retiring.add(x);
+    const t0 = Date.now();
+    const check = () => {
+      if (!x.open || !this.retiring.has(x)) return;
+      const busy = (this.serving.get(x) ?? 0) > 0 || [...this.callOn.values()].includes(x);
+      if ((!busy && Date.now() - t0 >= RETIRE_MS) || Date.now() - t0 >= RETIRE_MAX_MS || this.stopped) x.end("duplicate");
+      else setTimeout(check, 50).unref?.();
+    };
+    setTimeout(check, RETIRE_MS).unref?.();
   }
 
   /** For a layer: a connection ended (`peerGone`: no other connection to that peer is open). */
@@ -293,9 +324,13 @@ export class PeerNode {
     const dev = c.peer!.dev, now = this.running.get(dev) ?? 0;
     if (now >= (this.o.limits?.maxConcurrentCalls ?? 64)) return reply({ ok: false, code: "busy" });
     this.running.set(dev, now + 1);
+    this.serving.set(c, (this.serving.get(c) ?? 0) + 1); // 5.6.1: a duplicate being retired waits for this answer
     // 5.0: a HromadaError's code goes back as it is (refused, busy...); anything else thrown is "failed" (no message leaks)
     try { reply({ ok: true, b: await s.fn(c.peer!, m.b) }); } catch (e) { reply({ ok: false, code: e instanceof HromadaError && /^[a-z_]{1,32}$/.test(e.code) ? e.code : "failed" }); }
-    finally { const n = (this.running.get(dev) ?? 1) - 1; if (n > 0) this.running.set(dev, n); else this.running.delete(dev); }
+    finally {
+      const n = (this.running.get(dev) ?? 1) - 1; if (n > 0) this.running.set(dev, n); else this.running.delete(dev);
+      const k = (this.serving.get(c) ?? 1) - 1; if (k > 0) this.serving.set(c, k); else this.serving.delete(c);
+    }
   }
   /**
    * Calls a method on a connected peer and resolves with its answer. Rejects with a HromadaError: `gone` (not connected, or
