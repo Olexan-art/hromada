@@ -3,6 +3,19 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## Unreleased (5.7.0)
+
+- **Reachable from the internet with nothing in between** (`createMesh({ nat: true })`, `joinMesh` too): the device asks
+  its own router to forward its port (UPnP IGD, else NAT-PMP), learns the public address, and renews the mapping while
+  it runs (removed on `stop()`). Members ask each other where they can be reached (`pvm-addrs`, members only) and dial
+  those addresses every 30 s while they are apart; an invite carries the public address, so a device elsewhere joins
+  directly. `mesh.reachable()` says how (`upnp` / `natpmp`), the public address, global IPv6 addresses, or why not
+  (no answer from the router, or carrier-grade NAT). Only the device and its router talk: no server, no third party;
+  Node's own dgram and http, no native code. The router is asked on every network of the computer (a VPN or a virtual
+  machine's adapter often takes the default multicast route), and directly at its usual addresses as well; the SOAP
+  body is sent with its length (many routers read no chunked body). Tested against a real UPnP daemon (miniupnpd)
+  behind NAT. Additions only on the wire.
+
 ## 5.6.2 - 2026-11-30
 
 - **A mesh with a relay did not start inside an Electron window** (an Obsidian plugin): `setInterval(...).unref()`

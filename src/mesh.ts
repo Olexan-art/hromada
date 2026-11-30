@@ -25,6 +25,7 @@ import { devOf } from "./cred.js";
 import { PeerNode } from "./node.js";
 import { HromadaError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
 import { relayDial, relayRoom, RELAY_TOKEN } from "./relay.js";
+import { type NatStatus, PortMap } from "./nat.js";
 import type { SwarmOptions } from "./swarm.js";
 import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
 
@@ -52,6 +53,13 @@ export interface MeshOptions {
   discoveryPort?: number;
   /** A hromada relay both sides can reach (see hromada/relay): members that cannot reach each other meet there. */
   relay?: { host: string; port: number; /** 5.4: the relay's token (see hromada/relay); it goes into invites too */ token?: string };
+  /**
+   * 5.7: reachable from the internet with nothing in between: this device asks its own router to forward its port (UPnP,
+   * else NAT-PMP) and learns the public address; members tell each other where they can be reached and dial those
+   * addresses while they are apart; an invite carries the public address. `location`: a router's description URL
+   * (tests). Only this device and its router talk - no server.
+   */
+  nat?: boolean | { location?: string; label?: string };
   /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
   dht?: boolean | SwarmOptions;
   /** How long a credential issued to a member lasts (365 days). */
@@ -311,6 +319,9 @@ export class Mesh {
   private busy = new Map<string, number>();
   private lobbies = new Set<string>();
   private swarm: { stop(): Promise<void> } | null = null;
+  /** 5.7: the port mapping on the router (nat), and the dialling of members that are apart. */
+  private portMap: PortMap | null = null;
+  private redial: ReturnType<typeof setInterval> | null = null;
   private alive = false;
   private quit = new AbortController();
   private used = new Set<string>();
@@ -438,6 +449,7 @@ export class Mesh {
       try { await s.start(); this.swarm = s; } catch { /* no hyperswarm here: the other ways still work */ }
     }
     this.lobbyAll();
+    if (this.slot === 0 && this.o.nat) await this.startNat();
     // the founder looks for invites another process made (a CLI beside a serving process), for their relay rooms
     if (this.slot === 0 && this.st.issuerSeed && this.o.relay) {
       // a browser-like host (an Electron renderer: an Obsidian plugin) gives a number with no unref()
@@ -449,10 +461,63 @@ export class Mesh {
   async stop() {
     this.alive = false;
     if (this.tick) clearInterval(this.tick);
+    if (this.redial) clearInterval(this.redial);
+    await this.portMap?.stop();
     this.quit.abort();
     await this.swarm?.stop();
     await this.node.stop();
     this.unlock();
+  }
+
+  // ---------- 5.7: reachable from the internet ----------
+
+  /** Where this device can be reached from outside its network now: the router's public address, global IPv6. */
+  reachable(): NatStatus | undefined {
+    return this.portMap?.status();
+  }
+
+  private publicAddrs(): string[] {
+    const st = this.portMap?.status();
+    return st ? [...(st.external ? [st.external] : []), ...st.ipv6] : [];
+  }
+
+  private async startNat() {
+    const nat = typeof this.o.nat === "object" ? this.o.nat : {};
+    this.portMap = new PortMap(this.node.port, { ...(nat.location ? { location: nat.location } : {}), label: nat.label ?? `hromada ${this.name}` });
+    // members ask each other where they can be reached (only members: never an invite holder)
+    this.node.serve("pvm-addrs", () => true, (p) => {
+      if (p.name === INVITE_NAME || !this.members().some((m) => m.dev === p.dev)) throw new HromadaError("refused");
+      return { addrs: this.publicAddrs() };
+    });
+    await this.portMap.start().catch(() => undefined);
+    // members that are apart are dialled at the addresses they told, every 30 s
+    this.redial = setInterval(() => this.dialApart(), 30_000);
+    this.redial.unref?.();
+  }
+
+  /** A member just connected: ask where it can be reached from outside, and keep it for when the two are apart. */
+  private askAddrs(dev: string) {
+    if (!this.o.nat) return;
+    void this.node
+      .call(dev, "pvm-addrs", {}, { timeoutMs: 5000 })
+      .then((r) => {
+        const list = isObj(r) && Array.isArray(r.addrs) ? r.addrs.filter((a): a is string => typeof a === "string" && a.length <= 64).slice(0, 8) : [];
+        if (!list.length) return;
+        const before = JSON.stringify(this.st.addrs[dev] ?? []);
+        this.st.addrs[dev] = [...new Set([...list, ...(this.st.addrs[dev] ?? [])])].slice(0, 8);
+        if (JSON.stringify(this.st.addrs[dev]) !== before) this.persist();
+      })
+      .catch(() => undefined);
+  }
+
+  private dialApart() {
+    if (!this.alive) return;
+    const here = new Set(this.node.peers().map((p) => p.dev));
+    for (const [dev, list] of Object.entries(this.st.addrs)) {
+      if (dev === this.dev || here.has(dev) || this.st.revoked.includes(dev)) continue;
+      // "a.b.c.d:port" or "[v6]:port": the last colon splits; the brackets go before dialling
+      void dialStaggered(list, (h, p, ms) => this.node.connect(h.replace(/^\[|\]$/g, ""), p, ms), { done: () => !this.alive || this.node.peers().some((x) => x.dev === dev), until: Date.now() + 25_000, gapMs: 2000 });
+    }
   }
 
   // ---------- invites ----------
@@ -491,7 +556,9 @@ export class Mesh {
    */
   createInvite(o: { ttl?: string | number; role?: string; addrs?: string[] } = {}): string {
     if (this.slot !== 0) throw new HromadaError("not_main", "invites are made by the main process (or createInviteOffline)");
-    const r = makeInvite(this.st, this.node.port, { ...o, ...(this.o.relay ? { relay: this.o.relay } : {}) });
+    // 5.7: the public address the router gave (an invite carries IPv4 ones), so a device elsewhere can join directly
+    const pub = (this.portMap?.status().external ? [this.portMap.status().external!] : []).filter((a) => !(o.addrs ?? []).includes(a));
+    const r = makeInvite(this.st, this.node.port, { ...o, ...(pub.length ? { addrs: [...(o.addrs ?? []), ...pub] } : {}), ...(this.o.relay ? { relay: this.o.relay } : {}) });
     this.persist();
     this.lobby(r.dev, "");
     return r.invite;
@@ -664,7 +731,10 @@ export class Mesh {
 
   private peersChanged(ps: PeerInfo[]) {
     // to every member at every change: a connection that replaced a duplicate carries none of what went over the old one
-    for (const p of ps) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-ad", this.adBody(!this.ads.has(p.dev)));
+    for (const p of ps) if (p.name !== INVITE_NAME) {
+      if (!this.ads.has(p.dev)) this.askAddrs(p.dev);
+      this.node.sendMsg(p.dev, "pvm-ad", this.adBody(!this.ads.has(p.dev)));
+    }
     for (const dev of [...this.ads.keys()]) if (!ps.some((p) => p.dev === dev)) this.ads.delete(dev);
     this.lobbyAll();
     this.membersChanged();
