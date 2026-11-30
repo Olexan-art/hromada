@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## Unreleased (5.7.0)
+## 5.7.0 - 2026-12-01
 
 - **Reachable from the internet with nothing in between** (`createMesh({ nat: true })`, `joinMesh` too): the device asks
   its own router to forward its port (UPnP IGD, else NAT-PMP), learns the public address, and renews the mapping while
