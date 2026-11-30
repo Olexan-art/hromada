@@ -439,7 +439,11 @@ export class Mesh {
     }
     this.lobbyAll();
     // the founder looks for invites another process made (a CLI beside a serving process), for their relay rooms
-    if (this.slot === 0 && this.st.issuerSeed && this.o.relay) this.tick = setInterval(() => this.syncInvites(), 2000).unref();
+    if (this.slot === 0 && this.st.issuerSeed && this.o.relay) {
+      // a browser-like host (an Electron renderer: an Obsidian plugin) gives a number with no unref()
+      this.tick = setInterval(() => this.syncInvites(), 2000);
+      this.tick.unref?.();
+    }
   }
 
   async stop() {
@@ -710,7 +714,7 @@ export class Mesh {
           if (got) break;
           // the room timed out (a minute's wait): try again at once; an error: wait longer each time, up to 30 s
           wait = Date.now() - t0 > 50_000 ? 1000 : Math.min(30_000, wait * 2);
-          await new Promise((res) => setTimeout(res, wait).unref());
+          await new Promise((res) => setTimeout(res, wait).unref?.());
         }
       } finally { this.lobbies.delete(dev); }
     })();

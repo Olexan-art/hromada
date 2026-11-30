@@ -231,7 +231,7 @@ export function killTree(c: ChildProcess) {
     const pid = c.pid;
     try { process.kill(-pid, "SIGTERM"); } catch { c.kill(); }
     // 5.2: a server that ignores SIGTERM does not stay: SIGKILL to the group 3 s later
-    setTimeout(() => { if (c.exitCode === null && c.signalCode === null) { try { process.kill(-pid, "SIGKILL"); } catch { c.kill("SIGKILL"); } } }, 3000).unref();
+    setTimeout(() => { if (c.exitCode === null && c.signalCode === null) { try { process.kill(-pid, "SIGKILL"); } catch { c.kill("SIGKILL"); } } }, 3000).unref?.();
   }
 }
 
@@ -290,7 +290,7 @@ function session(mesh: Mesh, servers: Map<string, Exposed>, peer: PeerInfo, s: P
   s.on("end", () => {
     child.stdin!.end();
     const here = mesh.node.peers().some((p) => p.dev === dev);
-    if (here) setTimeout(() => killTree(child), 2000).unref(); else killTree(child);
+    if (here) setTimeout(() => killTree(child), 2000).unref?.(); else killTree(child);
   });
   if (!allowed) into(child.stdout!, s);
   else {

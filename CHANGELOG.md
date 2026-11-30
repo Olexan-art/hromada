@@ -3,6 +3,13 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## Unreleased (5.6.2)
+
+- **A mesh with a relay did not start inside an Electron window** (an Obsidian plugin): `setInterval(...).unref()`
+  threw there, because a browser-like host gives a number for a timer, not Node's Timeout. The two timers that called
+  `unref()` unconditionally (the founder's invite check with a relay, the relay redial wait) and the two in `mcp` now
+  call it only where it exists. Nothing on the wire changes.
+
 ## 5.6.1 - 2026-11-30
 
 - **A call could fail `gone` while the peer was there.** When both ends dial at once, one side could start a call on
