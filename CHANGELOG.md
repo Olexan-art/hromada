@@ -15,6 +15,9 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   machine's adapter often takes the default multicast route), and directly at its usual addresses as well; the SOAP
   body is sent with its length (many routers read no chunked body). Tested against a real UPnP daemon (miniupnpd)
   behind NAT. Additions only on the wire.
+  A router is believed only so far: an SSDP answer counts when its description is plain http on the very device that
+  answered (never loopback), and the control URL stays on that device - a stranger on a shared network cannot send this
+  computer's requests elsewhere; a router with no internet (it gives 0.0.0.0) is told as such, not as reachable.
 
 ## 5.6.2 - 2026-11-30
 

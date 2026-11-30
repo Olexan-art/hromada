@@ -28,8 +28,25 @@ const LEASE_S = 3600;
 /** 100.64.0.0/10 (carrier-grade NAT) and the private ranges: an "external" address there is no public address. */
 export function sharedAddress(ip: string): boolean {
   const p = ip.split(".").map(Number);
-  if (p.length !== 4 || p.some((x) => !Number.isInteger(x))) return false;
-  return p[0] === 10 || (p[0] === 100 && p[1]! >= 64 && p[1]! < 128) || (p[0] === 172 && p[1]! >= 16 && p[1]! < 32) || (p[0] === 192 && p[1] === 168) || p[0] === 127 || (p[0] === 169 && p[1] === 254);
+  if (p.length !== 4 || p.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return false;
+  return p[0] === 0 || p[0] === 10 || (p[0] === 100 && p[1]! >= 64 && p[1]! < 128) || (p[0] === 172 && p[1]! >= 16 && p[1]! < 32) || (p[0] === 192 && p[1] === 168) || p[0] === 127 || (p[0] === 169 && p[1] === 254);
+}
+
+/** What a router's "external address" is: a public one, none (no internet there: 0.0.0.0, empty, not an address), or
+ * a shared one (carrier-grade NAT, private). */
+export function publicKind(ip: string | undefined): "public" | "none" | "shared" {
+  if (!ip) return "none";
+  const p = ip.split(".").map(Number);
+  if (p.length !== 4 || p.some((x) => !Number.isInteger(x) || x < 0 || x > 255) || p[0] === 0) return "none";
+  return sharedAddress(ip) ? "shared" : "public";
+}
+
+/** The status for a router's answer: reachable at its public address, or why not. */
+function statusOf(via: "upnp" | "natpmp", ip: string | undefined, port: number): NatStatus {
+  const kind = publicKind(ip);
+  if (kind === "public") return { via, external: `${ip}:${port}`, ipv6: [], cgnat: false };
+  if (kind === "shared") return { via, ipv6: [], cgnat: true, why: `the router's own public address (${ip}) is shared by the provider (carrier-grade NAT)` };
+  return { via, ipv6: [], cgnat: false, why: "the router has no internet connection now (it gives no public address)" };
 }
 
 /** This computer's global IPv6 addresses (not link-local fe80::/10, not unique-local fc00::/7). */
@@ -88,6 +105,21 @@ function localIpv4(): string[] {
   return out;
 }
 
+/**
+ * An SSDP answer is taken only when its description is plain http on the very device that answered, and that device is
+ * not this computer's loopback: on a shared network (a café, a hotel) anyone may answer, and a LOCATION pointing
+ * elsewhere (a site, a local service) would make this computer send requests there.
+ */
+export function acceptLocation(loc: string, from: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(loc);
+  } catch {
+    return false;
+  }
+  return u.protocol === "http:" && u.hostname === from && !from.startsWith("127.") && from !== "0.0.0.0";
+}
+
 /** The addresses a home router usually has on the network of `addr`: .1, .254, .2. */
 function gatewaysOf(addr: string): string[] {
   const net = addr.split(".").slice(0, 3).join(".");
@@ -116,9 +148,9 @@ export function discover(timeoutMs = 2500): Promise<string[]> {
     for (const addr of localIpv4()) {
       const sock = createSocket({ type: "udp4", reuseAddr: true });
       socks.push(sock);
-      sock.on("message", (m) => {
+      sock.on("message", (m, from) => {
         const loc = /^location:\s*(\S+)/im.exec(m.toString("utf8"))?.[1];
-        if (loc && /^http:\/\//i.test(loc)) found.add(loc);
+        if (loc && acceptLocation(loc, from.address)) found.add(loc);
       });
       sock.on("error", () => undefined);
       sock.bind(0, addr, () => {
@@ -142,12 +174,22 @@ export function discover(timeoutMs = 2500): Promise<string[]> {
 /** The control URL and service type of the router's WAN connection, from its description. */
 export async function controlOf(location: string): Promise<{ url: string; service: string } | undefined> {
   const { body } = await http(location);
-  const base = /<URLBase>\s*([^<]+?)\s*<\/URLBase>/i.exec(body)?.[1] ?? new URL(location).origin;
+  const where = new URL(location);
+  const base = /<URLBase>\s*([^<]+?)\s*<\/URLBase>/i.exec(body)?.[1] ?? where.origin;
   for (const service of SERVICES) {
     const at = body.indexOf(service);
     if (at < 0) continue;
     const ctl = /<controlURL>\s*([^<]+?)\s*<\/controlURL>/i.exec(body.slice(at))?.[1];
-    if (ctl) return { url: new URL(ctl, base).toString(), service };
+    if (!ctl) continue;
+    let url: URL;
+    try {
+      url = new URL(ctl, base);
+    } catch {
+      continue;
+    }
+    // the router's own control, not an address elsewhere the description names
+    if (url.protocol !== "http:" || url.hostname !== where.hostname) continue;
+    return { url: url.toString(), service };
   }
   return undefined;
 }
@@ -263,9 +305,7 @@ export class PortMap {
           }
         }
         this.mapped = ext;
-        const ip = tag(await soap(this.ctl, "GetExternalIPAddress", {}), "NewExternalIPAddress");
-        const cgnat = !ip || sharedAddress(ip);
-        this.st = { via: "upnp", ...(ip && !cgnat ? { external: `${ip}:${ext}` } : {}), ipv6: [], cgnat, ...(cgnat ? { why: ip ? `the router's own public address (${ip}) is shared by the provider (carrier-grade NAT)` : "the router gave no public address" } : {}) };
+        this.st = statusOf("upnp", tag(await soap(this.ctl, "GetExternalIPAddress", {}), "NewExternalIPAddress"), ext);
         return;
       }
       // no UPnP: NAT-PMP to the usual router addresses of each network of this computer, all at once
@@ -275,9 +315,8 @@ export class PortMap {
       if (hit) this.pmpGateway = hit.gw;
       const pmp = hit ? { external: hit.external, port: hit.port } : undefined;
       if (pmp) {
-        const cgnat = sharedAddress(pmp.external);
         this.mapped = pmp.port;
-        this.st = { via: "natpmp", ...(cgnat ? {} : { external: `${pmp.external}:${pmp.port}` }), ipv6: [], cgnat, ...(cgnat ? { why: `the router's own public address (${pmp.external}) is shared by the provider (carrier-grade NAT)` } : {}) };
+        this.st = statusOf("natpmp", pmp.external, pmp.port);
         return;
       }
       this.st = { via: "none", ipv6: [], cgnat: false, why: "the router answers neither UPnP nor NAT-PMP (off in its settings, or not supported)" };
