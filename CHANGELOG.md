@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## Unreleased (5.6.2)
+## 5.6.2 - 2026-11-30
 
 - **A mesh with a relay did not start inside an Electron window** (an Obsidian plugin): `setInterval(...).unref()`
   threw there, because a browser-like host gives a number for a timer, not Node's Timeout. The two timers that called
