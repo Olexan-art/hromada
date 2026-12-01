@@ -106,7 +106,7 @@ encrypts only its own half, so the network is usually the limit.
 
 | Import | What |
 |---|---|
-| `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` - the owner lets each device in), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`; `Mesh`: `createInvite`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
+| `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` - the owner lets each device in), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`; `Mesh`: `createInvite` (5.7.2: `until`), `renew` and `untilOf` (5.7.2), `expires`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
 | `hromada/mcp` | `exposeMcp`, `bridgeMcp` (and the `hromada mcp ...` commands) |
 | `hromada` | `PeerNode`, the core: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`; credentials; `HromadaError` with `.hint` |
 | `hromada/relay` | `startRelay`, `relayDial`, `relayRoom` - run your own relay anywhere both sides can reach |

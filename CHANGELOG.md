@@ -5,6 +5,13 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 
 ## Unreleased (5.7.2)
 
+- **A member until a given time, and `renew()`**: `createInvite({ until })` (also `createInviteOffline`) - the member's
+  credential ends then (for a guest let in for a while), instead of `credentialDays`. The founder's
+  `mesh.renew(member, until)` moves that end - later to extend, sooner to cut short - for every identity the member was
+  enrolled with: given at once if it is connected, else when it next connects (before the old end; after it, only a new
+  invite). The member checks each new credential (signed by the mesh's issuer, for a key it holds, from the founder) and
+  keeps it; its connections made with the old one end at the old time and come back with the new one. `mesh.untilOf(m)`
+  (founder) and `mesh.expires` (any member) tell the end. A new rpc method, `pvm-renew`.
 - **`onEnroll`: the owner lets each device in** (`createMesh({ onEnroll })`, founder only). A device with a valid invite
   is asked about (its name, the device id it will have, the invite and its role, how it is connected) before it gets its
   credential or the mesh's secret; no, a throw or no answer in `enrollWaitMs` (90 s) turns it down with `declined` and

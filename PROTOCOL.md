@@ -121,7 +121,10 @@ layer their own message types with `handle` (unknown types are ignored by a peer
 `pvm-drop` (`{"drop":id}` and a newline, then index u32, length u32 and the bytes of each needed chunk). 5.7.2: the rpc method
 `pvm-enroll-wait` (null -> true), called by a founder on a guest every 5 s while its owner decides (`onEnroll`): the guest
 asks `pvm-enroll` again with the same key when its call times out meanwhile (the founder answers it once); a guest before
-5.7.2 answers `no_method` and gives up after 15 s. A guest the owner turns down gets the code `declined`. 5.0: `pvm-ad` may carry `rl: { b, s }`, a
+5.7.2 answers `no_method` and gives up after 15 s. A guest the owner turns down gets the code `declined`.
+5.7.2: the rpc method `pvm-renew` { creds: [{ cred, csig }] } -> true, from the founder to a member: new credentials
+(another `exp`) for the member's identities; the member takes them only from the founder, signed by the mesh's issuer,
+for keys it holds, and uses them from its next connection. 5.0: `pvm-ad` may carry `rl: { b, s }`, a
 revocation list the founder signed with the issuer key (`b`: base64url canonical JSON `{ v: 1, mesh, seq, revoked }`,
 `s`: Ed25519 signature); members keep the one with the highest `seq` and pass it on. **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):

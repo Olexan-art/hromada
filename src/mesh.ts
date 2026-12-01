@@ -21,13 +21,13 @@ import os from "node:os";
 import { join } from "node:path";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { isObj } from "./checks.js";
-import { devOf } from "./cred.js";
+import { checkPeerCred, devOf } from "./cred.js";
 import { PeerNode } from "./node.js";
 import { HromadaError, type LanOptions, type LanSelf, type PeerInfo } from "./proto.js";
 import { relayDial, relayRoom, RELAY_TOKEN } from "./relay.js";
 import { type NatStatus, PortMap } from "./nat.js";
 import type { SwarmOptions } from "./swarm.js";
-import { b64url, canonicalJson, fromB64url, utf8 } from "./util.js";
+import { b64url, canonicalJson, fromB64url, fromUtf8, utf8 } from "./util.js";
 
 const INVITE_NAME = "~invite";
 const PREFIX = "hromada://";
@@ -138,7 +138,11 @@ interface MeshState {
   addrs: Record<string, string[]>;
   /** members met (device id -> name): relay rooms are kept for those */
   known: Record<string, string>;
-  invites: Array<{ dev: string; role?: string; exp: number; /** 5.1: the invite's pre-shared key (hs3), base64url */ psk?: string }>;
+  invites: Array<{ dev: string; role?: string; exp: number; /** 5.1: the invite's pre-shared key (hs3), base64url */ psk?: string; /** 5.7.2: the member's credential ends then */ until?: number }>;
+  /** 5.7.2, founder: a member's main identity -> when its credential ends (one given with an `until`, or renewed) */
+  until?: Record<string, number>;
+  /** 5.7.2, founder: renewed credentials not yet taken by the member (identity -> credential), given when it connects */
+  renewals?: Record<string, { cred: string; csig: string }>;
   /** 5.1: the mesh hides its members' identities (hs3 required) */
   hide?: boolean;
   revoked: string[];
@@ -301,11 +305,12 @@ const mergeSpent = (a: MeshState["spent"] = [], b: MeshState["spent"] = []) => {
 };
 
 /** Adds an invite to a founder's state and returns it (the state is saved by the caller). */
-function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string } }): { invite: string; dev: string } {
+function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string }; until?: number }): { invite: string; dev: string } {
   if (!st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can invite");
+  if (o.until !== undefined && !(Number.isFinite(o.until) && o.until > Date.now())) throw new HromadaError("bad_until", "until: a time to come (milliseconds since 1970)");
   const exp = Math.floor((Date.now() + parseTtl(o.ttl)) / 1000) * 1000, seed = ed25519.utils.randomSecretKey();
   const g = guestCred(seed, exp), sig = ed25519.sign(utf8(canonicalJson(g.body)), fromB64url(st.issuerSeed));
-  st.invites.push({ dev: g.dev, exp, psk: b64url(invitePsk(seed)), ...(o.role ? { role: cleanName(o.role, "") } : {}) });
+  st.invites.push({ dev: g.dev, exp, psk: b64url(invitePsk(seed)), ...(o.role ? { role: cleanName(o.role, "") } : {}), ...(o.until !== undefined ? { until: Math.floor(o.until) } : {}) });
   // 5.0: an address the invite cannot carry (a host name, IPv6, a port out of range) is an error, not silently left out
   const ip4 = /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/;
   const fits = (a: string) => ip4.test(a) && a.split(/[.:]/).slice(0, 4).every((x) => Number(x) <= 255) && Number(a.split(":")[1]) > 0 && Number(a.split(":")[1]) < 65536;
@@ -319,7 +324,7 @@ function makeInvite(st: MeshState, port: number, o: { ttl?: string | number; rol
  * An invite made without opening the mesh - for a CLI, while another process (the one that serves) holds it open: that
  * process picks the invite up from the folder. The mesh must have been opened once (its port is known).
  */
-export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string } }): string {
+export function createInviteOffline(o: { dir: string; ttl?: string | number; role?: string; addrs?: string[]; relay?: { host: string; port: number; token?: string }; until?: number }): string {
   if (!load(o.dir)) throw new HromadaError("no_mesh", `no mesh in ${o.dir}`);
   // 5.0: read, add and write under the state lock, so a serving process's save in between is not undone
   return withStateLock(o.dir, () => {
@@ -407,6 +412,8 @@ export class Mesh {
     this.node.serve("pvm-enroll", (b) => isObj(b) && isKey(b.dev), (p, b) => this.enroll(p, b as { dev: string; name?: string }));
     // 5.0: a round trip, for a panel (a member before 5.0 answers no_method, which times the trip as well)
     this.node.serve("pvm-rtt", () => true, () => null);
+    // 5.7.2: a credential the founder renewed (another end): taken for this identity, kept, used from the next connection
+    this.node.serve("pvm-renew", (b) => isObj(b) && Array.isArray(b.creds) && b.creds.length > 0 && b.creds.length <= MESH_SLOTS, (p, b) => this.takeRenewal(p, b as { creds: unknown[] }));
     // 5.0: a revocation made in another process of the founder's computer (hromada top beside hromada mcp expose)
     this.node.serve("pvm-revoke", (b) => isObj(b) && typeof b.dev === "string", (p, b) => {
       if (this.slot !== 0 || !this.ownDevs().includes(p.dev)) throw new HromadaError("refused");
@@ -461,6 +468,10 @@ export class Mesh {
   /** 5.2: the folder this mesh is kept in (hromada/mcp keeps its pins there). */
   get dir() { return this.o.dir; }
   get dev() { return devOf(this.self); }
+  /** 5.7.2: when this device's credential ends (ms since 1970): after it, a new invite, or the founder's renew(). */
+  get expires(): number {
+    try { const c = JSON.parse(fromUtf8(fromB64url(this.self.cred))) as { exp?: unknown }; return typeof c.exp === "number" ? (c.exp < 1e11 ? c.exp * 1000 : c.exp) : 0; } catch { return 0; }
+  }
   get name() { return this.st.name; }
   get role() { return this.st.role; }
   get isFounder() { return !!this.st.issuerSeed; }
@@ -664,7 +675,7 @@ export class Mesh {
    * One string that lets one device join, until it is used or `ttl` passes ("10m" by default). Only the device that founded
    * the mesh can make one. `role` is told to the device that joins; `addrs` adds "host:port" addresses (a public one).
    */
-  createInvite(o: { ttl?: string | number; role?: string; addrs?: string[] } = {}): string {
+  createInvite(o: { ttl?: string | number; role?: string; addrs?: string[]; /** 5.7.2: the member's credential ends then (ms since 1970); renew() moves it */ until?: number } = {}): string {
     if (this.slot !== 0) throw new HromadaError("not_main", "invites are made by the main process (or createInviteOffline)");
     // 5.7: the public address the router gave (an invite carries IPv4 ones), so a device elsewhere can join directly
     const pub = (this.portMap?.status().external ? [this.portMap.status().external!] : []).filter((a) => !(o.addrs ?? []).includes(a));
@@ -712,7 +723,9 @@ export class Mesh {
     this.st.groups = { ...this.st.groups, [b.dev]: more };
     this.persist();
     setImmediate(() => this.broadcastAd()); // the others learn of the new member (by device id: a relay room for it)
-    const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed!); // valid() checked it
+    let exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000;
+    const seed = fromB64url(this.st.issuerSeed!); // valid() checked it
+    if (inv.until !== undefined) { exp = Math.min(exp, inv.until); this.st.until = { ...this.st.until, [b.dev]: exp }; this.persist(); }
     const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
     const answer = { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
@@ -774,6 +787,85 @@ export class Mesh {
    * assigned, kept in `known`, or a connected peer's credential), never the name a member advertises about itself, which
    * any member can set to another's. A name two different devices carry is refused as ambiguous.
    */
+  /**
+   * 5.7.2, founder only: moves when a member's credential ends (every identity it was enrolled with) - later to extend
+   * it, sooner to cut it short. The member gets the new one now if connected, else when it next connects (before the old
+   * one ends; after that only a new invite brings it back). Its open connections end at the old time and come back with
+   * the new credential.
+   */
+  async renew(target: string, until: number): Promise<void> {
+    if (!this.st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can renew");
+    if (this.slot !== 0) throw new HromadaError("not_main", "renewals are made by the main process");
+    if (!(Number.isFinite(until) && until > Date.now())) throw new HromadaError("bad_until", "until: a time to come (milliseconds since 1970)");
+    const main = this.mainOf(this.resolve(target));
+    if (this.ownDevs().includes(main) || this.st.revoked.includes(main)) throw new HromadaError("refused", "not a member that can be renewed");
+    const name = this.st.known[main];
+    if (name === undefined) throw new HromadaError("no_peer", "this device was not enrolled here");
+    const seed = fromB64url(this.st.issuerSeed), owner = ownerOfMesh(this.st.mesh), exp = Math.floor(until), all = [main, ...(this.st.groups?.[main] ?? [])];
+    const renewals = { ...this.st.renewals };
+    for (const d of all) renewals[d] = signCred(seed, { v: 2, owner, dev: d, kem: ZERO_KEM, name, exp });
+    this.st.renewals = renewals;
+    this.st.until = { ...this.st.until, [main]: exp };
+    this.persist();
+    const on = all.find((d) => this.node.peers().some((p) => p.dev === d));
+    if (on) await this.giveRenewal(on);
+  }
+  /** 5.7.2, founder: when a member's credential ends, for one enrolled with an `until` (or renewed); undefined otherwise. */
+  untilOf(target: string): number | undefined {
+    return this.st.until?.[this.mainOf(this.resolve(target))];
+  }
+  /** A member's main identity, from any of its identities. */
+  private mainOf(dev: string): string {
+    return this.st.groups?.[dev] ? dev : Object.entries(this.st.groups ?? {}).find(([, l]) => l.includes(dev))?.[0] ?? dev;
+  }
+  private giving = new Set<string>();
+  /**
+   * 5.7.2, founder: the renewed credentials of every identity of the member, to whichever of them is connected (they
+   * share one state on its computer); forgotten here once it has kept them.
+   */
+  private async giveRenewal(dev: string) {
+    const main = this.mainOf(dev), group = [main, ...(this.st.groups?.[main] ?? [])];
+    const creds = group.map((d) => this.st.renewals?.[d]).filter((c): c is { cred: string; csig: string } => !!c);
+    if (!creds.length || this.giving.has(main)) return;
+    this.giving.add(main);
+    try {
+      await this.node.call(dev, "pvm-renew", { creds }, { timeoutMs: 10_000 });
+      const rest = { ...this.st.renewals };
+      for (const d of group) if (creds.includes(rest[d]!)) delete rest[d]; // not one renewed again meanwhile
+      this.st.renewals = Object.keys(rest).length ? rest : undefined;
+      this.persist();
+    } catch { /* not now: when it next connects */ } finally { this.giving.delete(main); }
+  }
+  /**
+   * 5.7.2, member: renewed credentials from the founder, each for one of this device's identities (checked: signed by
+   * the mesh's issuer, this mesh's, for a key held here); kept on disk, and this process's own used from now on.
+   */
+  private takeRenewal(p: PeerInfo, b: { creds: unknown[] }) {
+    if (p.dev !== this.st.founder) throw new HromadaError("refused");
+    const issuers = this.st.issuers.map(fromB64url), owner = ownerOfMesh(this.st.mesh), now = Date.now();
+    const got = new Map<string, { cred: string; csig: string }>();
+    for (const c of b.creds) {
+      if (!isObj(c) || typeof c.cred !== "string" || typeof c.csig !== "string") throw new HromadaError("refused");
+      const r = checkPeerCred(c.cred, c.csig, issuers, now);
+      if ("code" in r || r.peer.owner !== owner) throw new HromadaError("refused");
+      got.set(r.peer.dev, { cred: c.cred, csig: c.csig });
+    }
+    const apply = (s: MeshState) => {
+      const mine = got.get(devOf(s));
+      if (mine) { s.cred = mine.cred; s.csig = mine.csig; }
+      for (const sl of s.slots ?? []) { const c = got.get(devOf(sl)); if (c) { sl.cred = c.cred; sl.csig = c.csig; } }
+    };
+    const held = new Set([devOf(this.st), ...(this.st.slots ?? []).map((x) => devOf(x))]);
+    if (![...got.keys()].every((d) => held.has(d))) throw new HromadaError("refused"); // only keys this device holds
+    // under the state lock: another process of this device may save meanwhile; not kept: "busy", given again next time
+    try { withStateLock(this.o.dir, () => { const disk = load(this.o.dir); if (disk) { apply(disk); save(this.o.dir, disk); } }, 1000); }
+    catch { throw new HromadaError("busy"); }
+    apply(this.st);
+    const own = got.get(this.dev);
+    if (own) this.self = { ...this.self, cred: own.cred, csig: own.csig };
+    return true;
+  }
+
   private resolve(target: string): string {
     if (this.knownKeys().has(target) || this.node.peers().some((p) => p.dev === target)) return target;
     const groupOf = (d: string) => (this.st.groups?.[d] ? d : Object.entries(this.st.groups ?? {}).find(([, l]) => l.includes(d))?.[0] ?? d);
@@ -883,6 +975,7 @@ export class Mesh {
   }
 
   private peersChanged(ps: PeerInfo[]) {
+    if (this.st.renewals) for (const p of ps) if (this.st.renewals[p.dev]) void this.giveRenewal(p.dev);
     // to every member at every change: a connection that replaced a duplicate carries none of what went over the old one
     for (const p of ps) if (p.name !== INVITE_NAME) {
       if (!this.ads.has(p.dev)) this.askAddrs(p.dev);
