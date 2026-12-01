@@ -229,33 +229,45 @@ export function renameRetry(rename: () => void, tries = 5, waitMs = 20) {
     try { rename(); return; } catch (e) {
       const code = (e as { code?: string }).code;
       if (i >= tries || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+      sleepSync(waitMs);
     }
   }
 }
-function save(dir: string, s: MeshState) {
+/**
+ * 5.7.2: a short wait that blocks. Atomics.wait throws on a browser-like main thread (an Electron renderer: an Obsidian
+ * plugin - "Atomics.wait cannot be called in this context"), which made the retries above throw at once; there the wait
+ * is a spin instead. Kept for the few milliseconds of a retry; a running Mesh does not block at all (persist below).
+ * @internal exported for the tests
+ */
+export function sleepSync(ms: number) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return; } catch { /* a renderer's main thread */ }
+  const end = performance.now() + ms;
+  while (performance.now() < end) { /* waiting */ }
+}
+function save(dir: string, s: MeshState, tries = 5) {
   // 5.0: the folder is this user's only (0700) and the file 0600 every time - a leftover .tmp kept the mode it had
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const f = join(dir, "mesh.json"), tmp = f + ".tmp";
   try { unlinkSync(tmp); } catch { /* none */ }
   writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 });
-  renameRetry(() => renameSync(tmp, f));
+  renameRetry(() => renameSync(tmp, f), tries);
   if (process.platform !== "win32") try { chmodSync(f, 0o600); } catch { /* best effort */ }
 }
 
 /**
  * 5.0: one writer of mesh.json at a time across processes (the serving process and a CLI making an invite): a lock file
- * made exclusively, waited for up to 3 s; one older than 10 s is a crashed writer's and is taken over.
+ * made exclusively, waited for up to 3 s; one older than 10 s is a crashed writer's and is taken over. 5.7.2: waitMs 0
+ * does not wait at all (a running Mesh tries again later instead).
  */
-function withStateLock<T>(dir: string, f: () => T): T {
+function withStateLock<T>(dir: string, f: () => T, waitMs = 3000): T {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const p = join(dir, "mesh.json.lock"), t0 = Date.now();
   for (;;) {
     try { closeSync(openSync(p, "wx", 0o600)); break; } catch (e) {
       if ((e as { code?: string }).code !== "EEXIST") throw e;
       try { if (Date.now() - statSync(p).mtimeMs > 10_000) { unlinkSync(p); continue; } } catch { continue; }
-      if (Date.now() - t0 > 3000) throw new HromadaError("busy", `${p}: another process is writing the mesh state`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      if (Date.now() - t0 >= waitMs) throw new HromadaError("busy", `${p}: another process is writing the mesh state`);
+      sleepSync(20);
     }
   }
   try { return f(); } finally { try { unlinkSync(p); } catch { /* gone */ } }
@@ -329,6 +341,8 @@ export class Mesh {
   private portMap: PortMap | null = null;
   private redial: ReturnType<typeof setInterval> | null = null;
   private alive = false;
+  private saveLater: ReturnType<typeof setTimeout> | undefined;
+  private dirty = false; // 5.7.2: a change not on disk yet
   private quit = new AbortController();
   private used = new Set<string>();
   /**
@@ -472,6 +486,7 @@ export class Mesh {
     this.quit.abort();
     await this.swarm?.stop();
     await this.node.stop();
+    await this.flushSave();
     this.unlock();
   }
 
@@ -585,8 +600,32 @@ export class Mesh {
   /** Saves the state, keeping invites another process added meanwhile (under the state lock: 5.0). */
   private persist() {
     if (this.slot !== 0) return;
-    try { withStateLock(this.o.dir, () => { if (this.st.issuerSeed) this.syncInvites(); save(this.o.dir, this.st); }); }
-    catch { /* another writer held it past 3 s: the next change saves this one too */ }
+    this.dirty = true;
+    if (this.saveLater) return; // a retry is already waiting: it saves this change too
+    if (!this.saveNow()) this.retrySave(100);
+  }
+  /**
+   * 5.7.2: one try that never blocks - the lock taken only if free, the rename tried once. Before, a busy lock or a
+   * rename Windows refused waited (Atomics.wait, which throws in an Obsidian window) and the change was kept in memory
+   * only until the next one.
+   */
+  private saveNow(): boolean {
+    try { withStateLock(this.o.dir, () => { if (this.st.issuerSeed) this.syncInvites(); save(this.o.dir, this.st, 1); }, 0); this.dirty = false; return true; }
+    catch { return false; }
+  }
+  /** 5.7.2: tries again later, waiting twice as long each time (up to 2 s), for as long as the mesh is open. */
+  private retrySave(ms: number) {
+    this.saveLater = setTimeout(() => {
+      this.saveLater = undefined;
+      if (!this.saveNow() && this.alive) this.retrySave(Math.min(ms * 2, 2000));
+    }, ms);
+    this.saveLater.unref?.();
+  }
+  /** 5.7.2: on stop, a save still waiting gets a few more tries (up to 3 s), without blocking. */
+  private async flushSave() {
+    clearTimeout(this.saveLater);
+    this.saveLater = undefined;
+    if (this.dirty) for (const t0 = Date.now(); !this.saveNow() && Date.now() - t0 < 3000; ) await new Promise((r) => setTimeout(r, 50));
   }
 
   private pendingInvite(dev: string) {
