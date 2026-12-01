@@ -3,6 +3,23 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## Unreleased (5.7.1)
+
+- **`mesh.reconnectNow()`**: back at once after a wake or a change of network - connections that went out of an address
+  this computer no longer has are ended (`node.dropStale()`), the router is asked again (on a new network it is another
+  one), the members are told the new address and those apart are dialled, and the relay rooms are joined again. An app
+  calls it on a wake or when the computer's addresses change; without it this happens within 30 s.
+- **A new public address is told to the members at once** (the router answered late, the provider changed it): a
+  `pvm-addrs` message to every member online; each member also sends its addresses when they connect, and asks again
+  when it was refused while enrolling.
+- **`nat.announce`**: addresses the router does not tell - a dynamic DNS name with the port forwarded
+  (`"office.example.org:41820"`) - told to the members and dialled while apart. `mesh.addrsOf(dev)`: what a member told.
+- **A peer that comes back from another address takes its place at once**: when a member that changed network dials
+  again, its new connection replaces the old one (dead, though not yet silent long enough to end) instead of losing the
+  tie to it - unless the new one is a worse kind of link (a relay for a direct one). An old connection silent for over
+  two pings is replaced too. Measured in the field tests: a laptop that moves to another network and router is back,
+  with a note written right after the move delivered, in about 4 s (it was a minute).
+
 ## 5.7.0 - 2026-12-01
 
 - **Reachable from the internet with nothing in between** (`createMesh({ nat: true })`, `joinMesh` too): the device asks

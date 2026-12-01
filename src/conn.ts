@@ -558,5 +558,9 @@ export class Conn {
     this.onEnd(this, code);
   }
   get open() { return !this.ended && this.ready; }
+  /** 5.7.1: how long nothing has come in on this connection (ms); a live peer pings every `pingMs`. */
+  get silentMs() { return performance.now() - this.lastRx; }
+  /** 5.7.1: this connection's ping interval (ms). */
+  get pingMs() { return this.tm.pingMs; }
 }
 

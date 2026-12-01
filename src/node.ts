@@ -31,6 +31,10 @@ export class PeerNode {
   private timer: ReturnType<typeof setInterval> | null = null;
   protected conns = new Set<Conn>();
   protected byDev = new Map<string, Conn>();
+  /** 5.7.1: the local address each connection went out of (a TCP socket's), to drop it when that address is gone. */
+  private localOf = new WeakMap<Conn, string>();
+  /** 5.7.1: the address of the other end of each connection (a TCP socket's), to see a peer come back from elsewhere. */
+  private remoteOf = new WeakMap<Conn, string>();
   private dialing = new Set<string>();
   /** Connections not yet open, by the address they came from (kept here only, to cap them; never reported). */
   private pendingBy = new Map<string, number>();
@@ -180,6 +184,10 @@ export class PeerNode {
       { custom: (t) => this.handlers.get(t)?.check, maxFrame: L.maxFrame, msgsPerSec: L.msgsPerSec, burst: L.burst, privateHello: this.o.privateHello, isRevoked: this.o.isRevoked,
         ...(psk ? { psk: { mine: safely(() => psk.mine(), null), lookup: (tag, ch) => safely(() => psk.keys(), [] as readonly Uint8Array[]).find((k) => pskTag(k, ch) === tag) ?? null, required: !!psk.required } } : {}) });
     c.near = near; c.link = link;
+    const local = (s as { localAddress?: string }).localAddress;
+    if (typeof local === "string") this.localOf.set(c, local.replace(/^::ffff:/, ""));
+    const remote = (s as { remoteAddress?: string }).remoteAddress;
+    if (typeof remote === "string") this.remoteOf.set(c, remote.replace(/^::ffff:/, ""));
     this.conns.add(c);
     c.onReady = (x) => {
       release();
@@ -191,7 +199,15 @@ export class PeerNode {
         // they never each close a different one and lose both. 5.0 (lk1 on both): first the better link - a direct
         // connection takes a relayed one's place - which both sides see alike, as both ends of a connection are one kind
         const ranked = old.proto.includes("lk1") && x.proto.includes("lk1") && LINK_RANK[old.link] !== LINK_RANK[x.link];
-        if (ranked ? LINK_RANK[old.link] > LINK_RANK[x.link] : old.tieKey <= x.tieKey) return this.retire(x);
+        // 5.7.1: an old connection silent for over two pings is dead (the peer changed network and dialled again): the new
+        // one takes its place whatever the tie says - kept, the dead one would hold the peer until its silence ran out
+        const dead = old.silentMs > 2 * old.pingMs + 1000;
+        // and one that comes from another address than the old one (the peer moved: another network, another router)
+        // takes the place at once - unless it is a worse kind of link (a relay for a direct one), which waits for the old
+        // one to be dead
+        const was = this.remoteOf.get(old), now = this.remoteOf.get(x);
+        const moved = !!was && !!now && was !== now && !(ranked && LINK_RANK[old.link] > LINK_RANK[x.link]);
+        if (!dead && !moved && (ranked ? LINK_RANK[old.link] > LINK_RANK[x.link] : old.tieKey <= x.tieKey)) return this.retire(x);
         // 4.3: the new one takes its place before the old one ends - ended first, the peer looked gone for a moment: its
         // calls were rejected `gone`, onPeers said it had left, and a reconnecting node dialled again (one more duplicate)
         this.byDev.set(dev, x); this.retire(old);
@@ -405,6 +421,25 @@ export class PeerNode {
       this.redialLater(dev);
     }, r.delay);
   }
+  /**
+   * 5.7.1: after a change of network (Wi-Fi to a hotspot, a cable pulled, a wake elsewhere) the connections that went out
+   * of an address this computer no longer has are dead, though they would look alive until their silence runs out:
+   * ended now, so the peers can be dialled again at once. Returns how many were ended.
+   */
+  dropStale(): number {
+    const here = new Set<string>(["127.0.0.1", "::1"]);
+    for (const list of Object.values(os.networkInterfaces())) for (const a of list ?? []) here.add(a.address.replace(/%.*$/, ""));
+    let n = 0;
+    for (const c of new Set(this.byDev.values())) {
+      const local = this.localOf.get(c);
+      if (local && !here.has(local.replace(/%.*$/, ""))) {
+        c.end("timeout");
+        n++;
+      }
+    }
+    return n;
+  }
+
   /** 3.8: stop dialling a remembered peer again. */
   forget(dev: string) { const r = this.remembered.get(dev); if (r?.timer) clearTimeout(r.timer); this.remembered.delete(dev); }
   /** 3.8: the devices this node would dial again if they went (never their addresses). */

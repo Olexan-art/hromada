@@ -59,7 +59,13 @@ export interface MeshOptions {
    * addresses while they are apart; an invite carries the public address. `location`: a router's description URL
    * (tests). Only this device and its router talk - no server.
    */
-  nat?: boolean | { location?: string; label?: string };
+  nat?: boolean | {
+    location?: string;
+    label?: string;
+    /** 5.7.1: addresses this device can be reached at that the router does not tell - a dynamic DNS name with the port
+     * forwarded to this device ("office.example.org:41820"): told to the members, dialled while apart. */
+    announce?: string[];
+  };
   /** Also meet on the public DHT (needs the optional `hyperswarm`), with its options. */
   dht?: boolean | SwarmOptions;
   /** How long a credential issued to a member lasts (365 days). */
@@ -471,6 +477,11 @@ export class Mesh {
 
   // ---------- 5.7: reachable from the internet ----------
 
+  /** 5.7.1: the addresses a member told it can be reached at from outside (newest first), dialled while apart. */
+  addrsOf(dev: string): string[] {
+    return [...(this.st.addrs[dev] ?? [])];
+  }
+
   /** Where this device can be reached from outside its network now: the router's public address, global IPv6. */
   reachable(): NatStatus | undefined {
     return this.portMap?.status();
@@ -478,12 +489,49 @@ export class Mesh {
 
   private publicAddrs(): string[] {
     const st = this.portMap?.status();
-    return st ? [...(st.external ? [st.external] : []), ...st.ipv6] : [];
+    const announce = typeof this.o.nat === "object" ? (this.o.nat.announce ?? []) : [];
+    return [...new Set([...(st?.external ? [st.external] : []), ...announce.filter((a) => typeof a === "string" && a.length <= 255 && a.includes(":")), ...(st?.ipv6 ?? [])])];
+  }
+
+  /** 5.7.1: tells every member online where this device can be reached now (its public address changed). */
+  private pushAddrs() {
+    const addrs = this.publicAddrs();
+    if (!addrs.length) return;
+    for (const p of this.node.peers()) if (p.name !== INVITE_NAME) this.node.sendMsg(p.dev, "pvm-addrs", { addrs });
+  }
+
+  private keepAddrs(dev: string, list: unknown) {
+    const got = Array.isArray(list) ? list.filter((a): a is string => typeof a === "string" && a.length <= 255 && a.includes(":")).slice(0, 8) : [];
+    if (!got.length) return;
+    const before = JSON.stringify(this.st.addrs[dev] ?? []);
+    // the newest first: they are dialled in this order
+    this.st.addrs[dev] = [...new Set([...got, ...(this.st.addrs[dev] ?? [])])].slice(0, 8);
+    if (JSON.stringify(this.st.addrs[dev]) !== before) this.persist();
+  }
+
+  /**
+   * 5.7.1: back at once after a wake or a change of network (Wi-Fi to a hotspot, another office): asks the router again
+   * (on a new network it is another one), tells the members the new address, dials the members that are apart at the
+   * addresses they told, and waits for them at the relay. Without it this happens by itself within 30 s.
+   */
+  async reconnectNow(): Promise<void> {
+    if (!this.alive) return;
+    // connections that went out of an address this computer no longer has are dead: ended now, dialled again below
+    this.node.dropStale();
+    if (this.portMap) await this.portMap.refresh().catch(() => undefined);
+    this.pushAddrs();
+    this.dialApart();
+    this.lobbyAll();
   }
 
   private async startNat() {
     const nat = typeof this.o.nat === "object" ? this.o.nat : {};
-    this.portMap = new PortMap(this.node.port, { ...(nat.location ? { location: nat.location } : {}), label: nat.label ?? `hromada ${this.name}` });
+    this.portMap = new PortMap(this.node.port, { ...(nat.location ? { location: nat.location } : {}), label: nat.label ?? `hromada ${this.name}`, changed: () => this.pushAddrs() });
+    // 5.7.1: a member that tells a new address (its router answered late, its provider changed it)
+    this.node.handle("pvm-addrs", (m) => Array.isArray(m.addrs), (p, m) => {
+      if (p.name === INVITE_NAME || !this.members().some((x) => x.dev === p.dev)) return;
+      this.keepAddrs(p.dev, m.addrs);
+    });
     // members ask each other where they can be reached (only members: never an invite holder)
     this.node.serve("pvm-addrs", () => true, (p) => {
       if (p.name === INVITE_NAME || !this.members().some((m) => m.dev === p.dev)) throw new HromadaError("refused");
@@ -496,18 +544,18 @@ export class Mesh {
   }
 
   /** A member just connected: ask where it can be reached from outside, and keep it for when the two are apart. */
-  private askAddrs(dev: string) {
+  private askAddrs(dev: string, tries = 3) {
     if (!this.o.nat) return;
+    // and this device's own, to it at once (it may not ask: an older one, or one still enrolling)
+    const mine = this.publicAddrs();
+    if (mine.length) this.node.sendMsg(dev, "pvm-addrs", { addrs: mine });
     void this.node
       .call(dev, "pvm-addrs", {}, { timeoutMs: 5000 })
-      .then((r) => {
-        const list = isObj(r) && Array.isArray(r.addrs) ? r.addrs.filter((a): a is string => typeof a === "string" && a.length <= 64).slice(0, 8) : [];
-        if (!list.length) return;
-        const before = JSON.stringify(this.st.addrs[dev] ?? []);
-        this.st.addrs[dev] = [...new Set([...list, ...(this.st.addrs[dev] ?? [])])].slice(0, 8);
-        if (JSON.stringify(this.st.addrs[dev]) !== before) this.persist();
-      })
-      .catch(() => undefined);
+      .then((r) => this.keepAddrs(dev, isObj(r) ? r.addrs : undefined))
+      .catch(() => {
+        // refused while it was still enrolling, or a moment's gap: asked again a little later
+        if (tries > 1 && this.alive) setTimeout(() => this.askAddrs(dev, tries - 1), 3000).unref?.();
+      });
   }
 
   private dialApart() {

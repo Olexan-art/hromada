@@ -259,7 +259,11 @@ export class PortMap {
 
   constructor(
     private port: number,
-    private o: { /** a router's description URL (tests), instead of asking the network */ location?: string; /** name shown in the router's list */ label?: string } = {},
+    private o: {
+      /** a router's description URL (tests), instead of asking the network */ location?: string;
+      /** name shown in the router's list */ label?: string;
+      /** 5.7.1: the public address changed (the router answered late, the provider gave a new one, another network) */ changed?: (st: NatStatus) => void;
+    } = {},
   ) {}
 
   status(): NatStatus {
@@ -274,8 +278,25 @@ export class PortMap {
     return this.status();
   }
 
+  /** 5.7.1: asks the router again from scratch - after a wake, or on another network (another router, another address). */
+  async refresh(): Promise<NatStatus> {
+    this.ctl = undefined;
+    this.mapped = 0;
+    await this.open();
+    return this.status();
+  }
+
   private async open(): Promise<void> {
     if (this.stopped) return;
+    const before = this.st.external;
+    try {
+      await this.openOnce();
+    } finally {
+      if (this.st.external !== before) this.o.changed?.(this.status());
+    }
+  }
+
+  private async openOnce(): Promise<void> {
     try {
       if (!this.ctl) {
         const locations = this.o.location ? [this.o.location] : await discover();
