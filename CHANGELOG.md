@@ -18,14 +18,17 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   enrolled with: given at once if it is connected, else when it next connects (before the old end; after it, only a new
   invite). The member checks each new credential (signed by the mesh's issuer, for a key it holds, from the founder) and
   keeps it; its connections made with the old one end at the old time and come back with the new one. `mesh.untilOf(m)`
-  (founder) and `mesh.expires` (any member) tell the end. A new rpc method, `pvm-renew`.
+  (founder) and `mesh.expires` (any member) tell the end. A new rpc method, `pvm-renew`. Cut short, the founder
+  refuses the member from the new end on, whatever credential it shows (one that never took the renewal); the other
+  members know only the credential and take an older one until it ends - to shut a member out of the whole mesh at
+  once, `revoke()` it. A revoked member's pending renewal is dropped.
 - **`onEnroll`: the owner lets each device in** (`createMesh({ onEnroll })`, founder only). A device with a valid invite
   is asked about (its name, the device id it will have, the invite and its role, how it is connected) before it gets its
   credential or the mesh's secret; no, a throw or no answer in `enrollWaitMs` (90 s) turns it down with `declined` and
   spends the invite. While the owner decides, the founder tells the device to wait (`pvm-enroll-wait`, a new rpc
-  method) and the device waits on past its `timeoutMs` (`joinMesh({ onWaiting })` is called meanwhile); a device
-  before 5.7.2 gives up after 15 s. The same invite asking for another key meanwhile is refused; asking again for the
-  same key gets the one answer. Without `onEnroll`, nothing changes.
+  method) and the device waits on past its `timeoutMs` (`joinMesh({ onWaiting })` is called meanwhile), up to
+  `timeoutMs` or 2 minutes, whichever is longer; a device before 5.7.2 gives up after 15 s. The same invite asking
+  for another key meanwhile is refused; asking again for the same key gets the one answer. Without `onEnroll`, nothing changes.
 - **Saving the mesh state never blocks a running mesh, and works in an Electron renderer** (an Obsidian plugin). A
   retry used `Atomics.wait`, which throws on a browser-like main thread ("Atomics.wait cannot be called in this
   context"): when an antivirus held `mesh.json` for a moment or a CLI held the state lock, the change (an invite, a

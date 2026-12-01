@@ -66,3 +66,24 @@ test("only the founder renews, and only a member it enrolled; a credential from 
   const own = JSON.parse(readFileSync(join(d, "c", "mesh.json"), "utf8")) as { cred: string; csig: string };
   await assert.rejects(C.node.call(B.dev, "pvm-renew", { creds: [{ cred: own.cred, csig: own.csig }] }), /refused/);
 });
+
+test("renew() that cuts the time short: the founder refuses the member from then, though it shows its older credential", async (t) => {
+  const d = tmp(t), ms: Mesh[] = []; t.after(stopAll(ms));
+  const A = await createMesh({ dir: join(d, "a"), name: "founder", ...fast }); ms.push(A);
+  const B = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`], until: Date.now() + 3_600_000 }), { dir: join(d, "b"), name: "guest", ...fast });
+  const dev = B.dev;
+  await B.stop(); // away: it never takes the renewal (or kept a copy of its old state)
+  await A.renew("guest", Date.now() + 1500);
+  await new Promise((r) => setTimeout(r, 2000));
+  const B2 = await createMesh({ dir: join(d, "b"), ...fast }); ms.push(B2);
+  assert.ok(B2.expires > Date.now() + 3_000_000, "it still holds the long credential");
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.ok(!A.members().some((m) => m.dev === dev), "the founder does not take it");
+  // and a revoked member's pending renewal is dropped
+  const C = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`] }), { dir: join(d, "c"), name: "c", ...fast });
+  await C.stop();
+  await A.renew("c", Date.now() + 60_000);
+  await A.revoke("c");
+  const st = JSON.parse(readFileSync(join(d, "a", "mesh.json"), "utf8")) as { renewals?: Record<string, unknown> };
+  assert.ok(!st.renewals || !Object.keys(st.renewals).includes(C.dev), "no renewal kept for a revoked member");
+});

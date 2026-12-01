@@ -405,7 +405,7 @@ export class Mesh {
       restrict: (p) => (p.name === INVITE_NAME ? ["pvm-enroll"] : o.node?.restrict?.(p) ?? null),
       ...(o.discoveryPort !== undefined ? { discoveryPort: o.discoveryPort } : {}),
       listenPort: slot === 0 ? o.port ?? st.port ?? 0 : 0,
-      isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev) && !this.recentlyEnrolled(p.dev)) || !!o.node?.isRevoked?.(p),
+      isRevoked: (p) => this.st.revoked.includes(p.dev) || (p.name === INVITE_NAME && !this.pendingInvite(p.dev) && !this.recentlyEnrolled(p.dev)) || this.pastUntil(p.dev) || !!o.node?.isRevoked?.(p),
       onPeers: (ps) => { this.peersChanged(ps); o.node?.onPeers?.(ps); },
     });
     this.node.handle("pvm-ad", (m) => typeof m.n === "string" && Array.isArray(m.c) && Array.isArray(m.k) && (m.rv === undefined || Array.isArray(m.rv)), (p, m) => this.heardAd(p, m));
@@ -791,7 +791,9 @@ export class Mesh {
    * 5.7.2, founder only: moves when a member's credential ends (every identity it was enrolled with) - later to extend
    * it, sooner to cut it short. The member gets the new one now if connected, else when it next connects (before the old
    * one ends; after that only a new invite brings it back). Its open connections end at the old time and come back with
-   * the new credential.
+   * the new credential. Cut short: the founder refuses the member from the new end on, whatever credential it shows;
+   * the other members know only the credential and take an older one until it ends - to shut a member out of the whole
+   * mesh at once, revoke() it. renew() is first of all for extending.
    */
   async renew(target: string, until: number): Promise<void> {
     if (!this.st.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh can renew");
@@ -813,6 +815,16 @@ export class Mesh {
   /** 5.7.2, founder: when a member's credential ends, for one enrolled with an `until` (or renewed); undefined otherwise. */
   untilOf(target: string): number | undefined {
     return this.st.until?.[this.mainOf(this.resolve(target))];
+  }
+  /**
+   * 5.7.2, founder: the member's end (its `until`, as renew() last set it) has passed. The founder refuses it from
+   * then - at the handshake and on the next heartbeat of an open connection - even when it shows an older credential
+   * that ends later (a member that never took a renewal that cut its time short).
+   */
+  private pastUntil(dev: string): boolean {
+    if (!this.st.issuerSeed || this.slot !== 0 || !this.st.until) return false;
+    const end = this.st.until[this.mainOf(dev)];
+    return end !== undefined && Date.now() >= end;
   }
   /** A member's main identity, from any of its identities. */
   private mainOf(dev: string): string {
@@ -858,7 +870,7 @@ export class Mesh {
     const held = new Set([devOf(this.st), ...(this.st.slots ?? []).map((x) => devOf(x))]);
     if (![...got.keys()].every((d) => held.has(d))) throw new HromadaError("refused"); // only keys this device holds
     // under the state lock: another process of this device may save meanwhile; not kept: "busy", given again next time
-    try { withStateLock(this.o.dir, () => { const disk = load(this.o.dir); if (disk) { apply(disk); save(this.o.dir, disk); } }, 1000); }
+    try { withStateLock(this.o.dir, () => { const disk = load(this.o.dir); if (disk) { apply(disk); save(this.o.dir, disk, 1); } }, 0); }
     catch { throw new HromadaError("busy"); }
     apply(this.st);
     const own = got.get(this.dev);
@@ -890,6 +902,7 @@ export class Mesh {
     for (const d of devs) {
       if (typeof d !== "string" || d === this.dev) continue;
       if (!this.st.revoked.includes(d)) { this.st.revoked.push(d); changed = true; }
+      if (this.st.renewals?.[d]) { const rest = { ...this.st.renewals }; delete rest[d]; this.st.renewals = Object.keys(rest).length ? rest : undefined; changed = true; }
       if (this.st.known[d] !== undefined) { delete this.st.known[d]; changed = true; }
       this.node.disconnect(d, "revoked");
     }
@@ -1207,11 +1220,13 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
   const gk = invitePsk(x.seed);
   const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, privateHello: true, psk: { mine: () => gk, keys: () => [gk] }, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
   // 5.7.2: a founder whose owner is asked (onEnroll) says so every 5 s: the wait goes on past timeoutMs while it does
+  // ... but never past a ceiling: timeoutMs or 2 minutes, whichever is longer (a founder telling it to wait forever)
+  const ceiling = Date.now() + Math.max(o.timeoutMs ?? 60_000, 120_000);
   let deadline = Date.now() + (o.timeoutMs ?? 60_000), told = 0;
   n.serve("pvm-enroll-wait", () => true, (p) => {
     if (p.dev !== founder) throw new HromadaError("refused");
     told = Date.now();
-    deadline = Math.max(deadline, told + 20_000);
+    deadline = Math.min(ceiling, Math.max(deadline, told + 20_000));
     try { o.onWaiting?.(); } catch { /* the app's */ }
     return true;
   });
@@ -1238,7 +1253,7 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     const left = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new HromadaError("timeout", "joining took longer than timeoutMs"); return ms; };
     const ask1 = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: Math.min(15_000, left()) });
     // 5.7.2: no answer yet while the founder says to wait: ask again (it is the same request, answered once)
-    const ask = async (): Promise<unknown> => { for (;;) { try { return await ask1(); } catch (e) { if ((e as { code?: string }).code === "timeout" && waiting()) continue; throw e; } } };
+    const ask = async (): Promise<unknown> => { for (;;) { try { return await ask1(); } catch (e) { if ((e as { code?: string }).code === "timeout" && waiting() && Date.now() < ceiling) continue; throw e; } } };
     let r: Record<string, unknown>;
     try { r = (await ask()) as Record<string, unknown>; } catch (e) {
       if ((e as { code?: string }).code !== "gone") throw e;
