@@ -19,6 +19,8 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   tie to it - unless the new one is a worse kind of link (a relay for a direct one). An old connection silent for over
   two pings is replaced too. Measured in the field tests: a laptop that moves to another network and router is back,
   with a note written right after the move delivered, in about 4 s (it was a minute).
+- **A dial with a deadline ends at the deadline**: its timer may fire a moment before the clock reaches it (seen on
+  Node 24 on Linux), and the wait then went on until a hanging dial gave up (up to 10 s instead of the deadline).
 
 ## 5.7.0 - 2026-12-01
 

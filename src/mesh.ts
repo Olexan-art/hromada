@@ -912,8 +912,11 @@ export async function dialStaggered(addrs: readonly string[], dial: (host: strin
   let running = 0;
   await new Promise<void>((finish) => {
     let wake: ReturnType<typeof setTimeout> | undefined;
-    const end = setTimeout(() => check(), Math.max(0, o.until - Date.now())); // the deadline, even while a dial still hangs
-    const check = () => { if (o.done() || Date.now() >= o.until || (!queue.length && !running)) { clearTimeout(wake); clearTimeout(end); finish(); return true; } return false; };
+    // the deadline, even while a dial still hangs. 5.7.1: it ends the wait by itself - a timer may fire a moment before
+    // Date.now() reaches `until` (seen on Node 24), and a check of the clock then kept waiting for the hanging dial
+    let due = false;
+    const end = setTimeout(() => { due = true; check(); }, Math.max(0, o.until - Date.now()));
+    const check = () => { if (due || o.done() || Date.now() >= o.until || (!queue.length && !running)) { clearTimeout(wake); clearTimeout(end); finish(); return true; } return false; };
     const next = () => {
       if (check() || !queue.length || running >= max) return;
       const a = queue.shift()!, i = a.lastIndexOf(":");

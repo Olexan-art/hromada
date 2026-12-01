@@ -155,19 +155,20 @@ test("5.7.1 nat: a new public address (the provider changed it) is told to the m
   const fast = { discoveryPort: 0, node: { timings: { pingMs: 200, silentMs: 2000 } } };
   const A = await createMesh({ dir: mkdtempSync(join(tmpdir(), "hromada-nat-a-")), name: "home", ...fast, nat: { location: r.location, announce: ["home.example.org:41999"] } } as Parameters<typeof createMesh>[0]);
   const B = await joinMesh(A.createInvite({ addrs: [`127.0.0.1:${A.port}`] }), { dir: mkdtempSync(join(tmpdir(), "hromada-nat-b-")), name: "laptop", ...fast, nat: { location: r.location } } as Parameters<typeof joinMesh>[1]);
+  let r2: Awaited<ReturnType<typeof router>> | undefined;
   try {
     // the public address (it comes in the invite too) and the announced name (dynamic DNS: only from the device)
     assert.ok(await until(() => B.addrsOf(A.dev).includes(`198.51.100.23:${A.port}`) && B.addrsOf(A.dev).includes("home.example.org:41999"), 15_000), `the laptop knows where the home is: ${JSON.stringify(B.addrsOf(A.dev))}`);
     // the provider gives the home a new address: asked again, it goes to the laptop without waiting
-    const r2 = await router({ ip: "203.0.113.99" });
+    r2 = await router({ ip: "203.0.113.99" });
     (A as unknown as { portMap: { o: { location?: string } } }).portMap.o.location = r2.location;
     await A.reconnectNow();
     assert.equal(A.reachable()?.external, `203.0.113.99:${A.port}`);
     assert.ok(await until(() => B.addrsOf(A.dev)[0] === `203.0.113.99:${A.port}`), `the new address first: ${JSON.stringify(B.addrsOf(A.dev))}`);
-    r2.server.close();
   } finally {
     await B.stop();
     await A.stop();
     r.server.close();
+    r2?.server.close();
   }
 });
