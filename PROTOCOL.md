@@ -118,7 +118,10 @@ Every JSON message is an object with a string `t`. The core node (`PeerNode`) kn
 layer their own message types with `handle` (unknown types are ignored by a peer without a handler). hromada/mesh uses
 `pvm-ad` and the rpc methods `pvm-enroll`, `pvm-rtt` and `pvm-revoke`; 5.1, hromada/drop: the rpc methods `pvm-drop-offer`
 { name, size, sha256, chunks: [[length, sha256]] } -> { id, need }, `pvm-drop-done` { id } -> { ok }, and the stream kind
-`pvm-drop` (`{"drop":id}` and a newline, then index u32, length u32 and the bytes of each needed chunk). 5.0: `pvm-ad` may carry `rl: { b, s }`, a
+`pvm-drop` (`{"drop":id}` and a newline, then index u32, length u32 and the bytes of each needed chunk). 5.7.2: the rpc method
+`pvm-enroll-wait` (null -> true), called by a founder on a guest every 5 s while its owner decides (`onEnroll`): the guest
+asks `pvm-enroll` again with the same key when its call times out meanwhile (the founder answers it once); a guest before
+5.7.2 answers `no_method` and gives up after 15 s. A guest the owner turns down gets the code `declined`. 5.0: `pvm-ad` may carry `rl: { b, s }`, a
 revocation list the founder signed with the issuer key (`b`: base64url canonical JSON `{ v: 1, mesh, seq, revoked }`,
 `s`: Ed25519 signature); members keep the one with the highest `seq` and pass it on. **3.1.1:** a known `t` whose fields do not fit its shape ends the
 connection (`bad_frame`); an unknown `t` is ignored. Shapes (`MSG_CHECKS` in the code is the authority):
@@ -175,7 +178,7 @@ path, and answers `fileDone`. A part that does not match is removed.
 `bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
 `bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages), `revoked`.
 5.0: an rpc answer (`rpcr`, `ok: false`) carries the handler's own code when it threw a HromadaError (`refused`...), else
-`failed`. None of them, and no event the library emits, carries an address.
+`failed`. 5.7.2: `declined` (the founder's owner did not let the device in). None of them, and no event the library emits, carries an address.
 
 ## 10. Known limits (to be addressed)
 

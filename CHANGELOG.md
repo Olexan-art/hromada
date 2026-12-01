@@ -5,6 +5,13 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 
 ## Unreleased (5.7.2)
 
+- **`onEnroll`: the owner lets each device in** (`createMesh({ onEnroll })`, founder only). A device with a valid invite
+  is asked about (its name, the device id it will have, the invite and its role, how it is connected) before it gets its
+  credential or the mesh's secret; no, a throw or no answer in `enrollWaitMs` (90 s) turns it down with `declined` and
+  spends the invite. While the owner decides, the founder tells the device to wait (`pvm-enroll-wait`, a new rpc
+  method) and the device waits on past its `timeoutMs` (`joinMesh({ onWaiting })` is called meanwhile); a device
+  before 5.7.2 gives up after 15 s. The same invite asking for another key meanwhile is refused; asking again for the
+  same key gets the one answer. Without `onEnroll`, nothing changes.
 - **Saving the mesh state never blocks a running mesh, and works in an Electron renderer** (an Obsidian plugin). A
   retry used `Atomics.wait`, which throws on a browser-like main thread ("Atomics.wait cannot be called in this
   context"): when an antivirus held `mesh.json` for a moment or a CLI held the state lock, the change (an invite, a

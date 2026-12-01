@@ -70,6 +70,15 @@ export interface MeshOptions {
   dht?: boolean | SwarmOptions;
   /** How long a credential issued to a member lasts (365 days). */
   credentialDays?: number;
+  /**
+   * 5.7.2, founder only: asked before a device that holds a valid invite gets its credential and the mesh's secret - true
+   * lets it in. Until it answers, the device is told to wait (`pvm-enroll-wait`; a device before 5.7.2 gives up after
+   * 15 s). False, a throw or no answer in `enrollWaitMs` refuses it with `declined`, and that invite is spent.
+   * Without it, any device with a valid invite is let in at once (as before).
+   */
+  onEnroll?: (guest: EnrollRequest) => boolean | Promise<boolean>;
+  /** 5.7.2: how long onEnroll may take (90 s). */
+  enrollWaitMs?: number;
   /** Members that came or went. */
   onMembers?: (members: MeshMember[]) => void;
   /** Anything else for the node underneath (limits, timings...). */
@@ -98,6 +107,18 @@ const invitePsk = (seed: Uint8Array) => new Uint8Array(hkdfSync("sha256", seed, 
  * (5.2) is the name in its credential, signed by the founder and unique in the mesh - the one to address or trust it by.
  */
 export interface MeshMember { dev: string; name: string; credName: string; caps: string[]; role?: string; near?: boolean }
+/** 5.7.2: a device asking to join with a valid invite (MeshOptions.onEnroll). */
+export interface EnrollRequest {
+  /** The name it asked for (the founder may add "-2"). */
+  name: string;
+  /** The device id it will have in the mesh. */
+  dev: string;
+  /** The invite's own id (the guest identity), and the role it carries. */
+  invite: string;
+  role?: string;
+  /** How it is connected: "lan", "direct", "relay"... */
+  link?: string;
+}
 
 interface MeshState {
   v: 1;
@@ -354,6 +375,8 @@ export class Mesh {
   private recentlyEnrolled(guest: string) { const e = this.enrolled.get(guest); return !!e && Date.now() - e.at < 60_000; }
   /** 5.4: the guests enrolled in the last minute (they may come back for an answer they did not get). */
   private freshEnrolled() { return [...this.enrolled].filter(([g]) => this.recentlyEnrolled(g)); }
+  /** 5.7.2: guests waiting for onEnroll (by invite id): the key they asked for and the answer to come. */
+  private approving = new Map<string, { dev: string; ok: Promise<boolean> }>();
   private tick: ReturnType<typeof setInterval> | null = null;
   private self: LanSelf;
 
@@ -651,18 +674,32 @@ export class Mesh {
     return r.invite;
   }
 
-  private enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
+  private async enroll(p: PeerInfo, b: { dev: string; name?: string; more?: unknown }) {
     // 5.4: the same guest, the same key, within the minute: the answer it may not have received, again
-    const again = p.name === INVITE_NAME ? this.enrolled.get(p.dev) : undefined;
-    if (again && this.recentlyEnrolled(p.dev)) { if (again.dev !== b.dev) throw new HromadaError("refused"); return again.answer; }
-    const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
-    if (!inv || !this.st.issuerSeed) throw new HromadaError("refused");
+    const done = () => { const e = p.name === INVITE_NAME ? this.enrolled.get(p.dev) : undefined; return e && this.recentlyEnrolled(p.dev) ? e : undefined; };
+    let again = done();
+    if (again) { if (again.dev !== b.dev) throw new HromadaError("refused"); return again.answer; }
     // 5.0: a key the mesh knows already (a member, one of its identities, the founder's) is not enrolled again: a leaked invite
     // could otherwise rename that member and tie the holder's keys to it
     // (the same set for the main key and the other identities: a slot of another member or of the founder in `more` would
     // have been grouped with the holder's key, and revoking the holder would have revoked them)
+    const valid = () => {
+      const inv = p.name === INVITE_NAME && this.slot === 0 ? this.pendingInvite(p.dev) : undefined;
+      if (!inv || !this.st.issuerSeed || !isKey(b.dev) || this.knownKeys().has(b.dev)) throw new HromadaError("refused");
+      return inv;
+    };
+    let inv = valid();
+    // 5.7.2: the owner says yes first; nothing about the mesh (its credential, its secret) is given before that
+    if (this.o.onEnroll) {
+      let a = this.approving.get(inv.dev);
+      if (a && a.dev !== b.dev) throw new HromadaError("refused"); // the same invite asking for another key meanwhile
+      if (!a) { a = { dev: b.dev, ok: this.approve(p, inv, b) }; this.approving.set(inv.dev, a); }
+      if (!(await a.ok)) throw new HromadaError("declined");
+      again = done(); // a second request of the same guest, answered while this one waited
+      if (again) { if (again.dev !== b.dev) throw new HromadaError("refused"); return again.answer; }
+      inv = valid(); // still open after the wait (not revoked, not expired, the key not taken meanwhile)
+    }
     const taken = this.knownKeys();
-    if (!isKey(b.dev) || taken.has(b.dev)) throw new HromadaError("refused");
     const more = Array.isArray(b.more) ? [...new Set(b.more.filter(isKey))].filter((d) => d !== b.dev && !taken.has(d)).slice(0, MESH_SLOTS - 1) : [];
     this.used.add(inv.dev); // used: the guest identity is refused from now on
     this.st.spent = mergeSpent(this.st.spent, [{ dev: inv.dev, exp: inv.exp }]);
@@ -675,13 +712,42 @@ export class Mesh {
     this.st.groups = { ...this.st.groups, [b.dev]: more };
     this.persist();
     setImmediate(() => this.broadcastAd()); // the others learn of the new member (by device id: a relay room for it)
-    const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed);
+    const exp = Date.now() + (this.o.credentialDays ?? 365) * 86_400_000, seed = fromB64url(this.st.issuerSeed!); // valid() checked it
     const c = signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: b.dev, kem: ZERO_KEM, name, exp });
     const extra = more.map((d) => signCred(seed, { v: 2, owner: ownerOfMesh(this.st.mesh), dev: d, kem: ZERO_KEM, name, exp }));
     const answer = { ...c, more: extra, name, ...(this.st.hide ? { hide: true } : {}), mesh: this.st.mesh, secret: this.st.secret, founder: this.dev, founderName: this.st.name, ...(inv.role ? { role: inv.role } : {}) };
     for (const [g, e] of this.enrolled) if (Date.now() - e.at >= 60_000) this.enrolled.delete(g);
     this.enrolled.set(inv.dev, { dev: b.dev, at: Date.now(), answer, ...(inv.psk ? { psk: inv.psk } : {}) });
     return answer;
+  }
+
+  /**
+   * 5.7.2: asks onEnroll, telling the guest to wait every 5 s meanwhile (`pvm-enroll-wait`: a guest from 5.7.2 on waits
+   * on). No, a throw, no answer in enrollWaitMs or the mesh stopping: refused, and the invite is spent.
+   */
+  private async approve(p: PeerInfo, inv: MeshState["invites"][number], b: { dev: string; name?: string }): Promise<boolean> {
+    const wait = () => void this.node.call(p.dev, "pvm-enroll-wait", null, { timeoutMs: 4000 }).catch(() => { /* a guest before 5.7.2, or gone */ });
+    wait();
+    const every = setInterval(wait, 5000);
+    every.unref?.();
+    let cap: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const link = this.node.links().find((l) => l.dev === p.dev)?.link;
+      const asked = Promise.resolve().then(() => this.o.onEnroll!({ name: memberName(b.name, "device"), dev: b.dev, invite: inv.dev, ...(inv.role ? { role: inv.role } : {}), ...(link ? { link } : {}) }));
+      const ok = await Promise.race([asked.then((v) => v === true, () => false), new Promise<boolean>((r) => { cap = setTimeout(() => r(false), this.o.enrollWaitMs ?? 90_000); cap.unref?.(); })]);
+      if (!ok || !this.alive) {
+        this.used.add(inv.dev);
+        this.st.spent = mergeSpent(this.st.spent, [{ dev: inv.dev, exp: inv.exp }]);
+        this.st.invites = this.st.invites.filter((i) => i.dev !== inv.dev);
+        this.persist();
+        return false;
+      }
+      return true;
+    } finally {
+      clearInterval(every);
+      clearTimeout(cap);
+      this.approving.delete(inv.dev);
+    }
   }
 
   /**
@@ -976,7 +1042,7 @@ export function createMesh(o: MeshOptions): Promise<Mesh> { return Mesh.open(o);
  * relay), gets a credential for a key made here, keeps it in `o.dir`, and opens the mesh. A `dir` that already holds
  * that mesh simply opens it.
  */
-export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: number }): Promise<Mesh> {
+export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: number; /** 5.7.2: the founder asked its owner and this device waits (called every few seconds) */ onWaiting?: () => void }): Promise<Mesh> {
   const x = decodeInvite(invite);
   const had = load(o.dir);
   if (had) {
@@ -990,9 +1056,18 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
   // takes it (hs3); any other answers the private hello as before (hs2)
   const gk = invitePsk(x.seed);
   const n = new PeerNode({ self: () => guest, issuers: [x.issuer], discoveryPort: o.discoveryPort ?? undefined, privateBeacon: true, privateHello: true, psk: { mine: () => gk, keys: () => [gk] }, ...(o.node?.timings ? { timings: o.node.timings } : {}) });
+  // 5.7.2: a founder whose owner is asked (onEnroll) says so every 5 s: the wait goes on past timeoutMs while it does
+  let deadline = Date.now() + (o.timeoutMs ?? 60_000), told = 0;
+  n.serve("pvm-enroll-wait", () => true, (p) => {
+    if (p.dev !== founder) throw new HromadaError("refused");
+    told = Date.now();
+    deadline = Math.max(deadline, told + 20_000);
+    try { o.onWaiting?.(); } catch { /* the app's */ }
+    return true;
+  });
+  const waiting = () => Date.now() - told < 12_000;
   await n.start();
   try {
-    const deadline = Date.now() + (o.timeoutMs ?? 60_000);
     const here = () => n.peers().some((p) => p.dev === founder);
     // the founder at the invite's addresses, through its relay, or on the local network (discovery), within `ms`
     const reach = async (ms: number) => {
@@ -1011,7 +1086,9 @@ export async function joinMesh(invite: string, o: MeshOptions & { timeoutMs?: nu
     // same key - the founder gives the same answer to the same guest and key for a minute
     // 5.4.1: within what is left of timeoutMs (15 s at most)
     const left = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new HromadaError("timeout", "joining took longer than timeoutMs"); return ms; };
-    const ask = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: Math.min(15_000, left()) });
+    const ask1 = () => n.call(founder, "pvm-enroll", { dev, name: asked, more: extraSeeds.map((x) => b64url(ed25519.getPublicKey(x))) }, { timeoutMs: Math.min(15_000, left()) });
+    // 5.7.2: no answer yet while the founder says to wait: ask again (it is the same request, answered once)
+    const ask = async (): Promise<unknown> => { for (;;) { try { return await ask1(); } catch (e) { if ((e as { code?: string }).code === "timeout" && waiting()) continue; throw e; } } };
     let r: Record<string, unknown>;
     try { r = (await ask()) as Record<string, unknown>; } catch (e) {
       if ((e as { code?: string }).code !== "gone") throw e;
