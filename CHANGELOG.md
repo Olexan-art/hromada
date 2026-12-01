@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## Unreleased (5.7.1)
+## 5.7.1 - 2026-12-01
 
 - **`mesh.reconnectNow()`**: back at once after a wake or a change of network - connections that went out of an address
   this computer no longer has are ended (`node.dropStale()`), the router is asked again (on a new network it is another
