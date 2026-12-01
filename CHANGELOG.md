@@ -5,6 +5,13 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
 
 ## Unreleased (5.7.2)
 
+- **A backup of the founder: `exportFounder(dir, password)` and `restoreFounder(backup, password, { dir })`**. The
+  founder's whole state (its issuer key, the mesh's secret, the members it enrolled, the revocations) as one string
+  sealed with a password (scrypt N=2^15, AES-256-GCM; 8 characters at least), to keep somewhere other than that
+  computer; restored on another one, it is the same founder (the same device id and port): the members come back and
+  it invites again. Only one may run - restore when the old one is gone. A founder now takes what it lacks from any
+  revocation list it signed that a member passes on, and signs one above it: a member revoked after the backup stays
+  revoked, and a revocation the restored founder makes is not below the number the members hold.
 - **A member until a given time, and `renew()`**: `createInvite({ until })` (also `createInviteOffline`) - the member's
   credential ends then (for a guest let in for a while), instead of `credentialDays`. The founder's
   `mesh.renew(member, until)` moves that end - later to extend, sooner to cut short - for every identity the member was

@@ -102,7 +102,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 
 | Імпорт | Що |
 |---|---|
-| `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` — власник впускає кожен пристрій), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`; `Mesh`: `createInvite` (5.7.2: `until`), `renew` і `untilOf` (5.7.2), `expires`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
+| `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` — власник впускає кожен пристрій), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`, `exportFounder` і `restoreFounder` (5.7.2: резервна копія засновника під паролем); `Mesh`: `createInvite` (5.7.2: `until`), `renew` і `untilOf` (5.7.2), `expires`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
 | `hromada/mcp` | `exposeMcp`, `bridgeMcp` (і команди `hromada mcp ...`) |
 | `hromada` | `PeerNode`, ядро: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`; посвідчення; `HromadaError` із `.hint` |
 | `hromada/relay` | `startRelay`, `relayDial`, `relayRoom`: запустіть власний relay будь-де, куди мають доступ обидві сторони |

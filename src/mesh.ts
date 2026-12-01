@@ -15,7 +15,7 @@
 //
 // Members are addressed by name and by what they can do: `advertise({ caps: ["gpu"] })`, then `callAny({ cap: "gpu" },
 // "infer", body)` - the least busy member with that cap is called, and the next one if it goes or times out.
-import { createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scryptSync } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -917,6 +917,17 @@ export class Mesh {
     if (!this.st.issuers.some((k) => { try { return ed25519.verify(sig, body, fromB64url(k)); } catch { return false; } })) return false;
     let x: unknown; try { x = JSON.parse(new TextDecoder().decode(body)); } catch { return false; }
     if (!isObj(x) || x.v !== 1 || x.mesh !== this.st.mesh || !Number.isSafeInteger(x.seq) || !Array.isArray(x.revoked)) return false;
+    // 5.7.2: a founder restored from a backup (restoreFounder) may hold an older list than its members: it takes what it
+    // lacks from any list it signed, and signs one above both - so a member revoked after the backup stays revoked, and
+    // a revocation made now is not below the members' number
+    if (this.st.issuerSeed && this.slot === 0) {
+      if (rl.b === this.st.revSigned?.b) return false;
+      const grew = this.applyRevoked((x.revoked as unknown[]).filter((d): d is string => typeof d === "string" && d.length < 64));
+      if ((x.seq as number) < (this.st.revSeq ?? 0) && !grew) return false;
+      this.st.revSeq = Math.max(this.st.revSeq ?? 0, x.seq as number);
+      this.signRevocations();
+      return true;
+    }
     if ((x.seq as number) <= (this.st.revSeq ?? 0)) return false;
     this.st.revSeq = x.seq as number; this.st.revSigned = { b: rl.b, s: rl.s };
     this.applyRevoked((x.revoked as unknown[]).filter((d): d is string => typeof d === "string" && d.length < 64));
@@ -1129,6 +1140,52 @@ export async function dialStaggered(addrs: readonly string[], dial: (host: strin
 
 /** Opens the mesh kept in `o.dir`, or founds a new one there (this device holds its issuer key and can invite). */
 export function createMesh(o: MeshOptions): Promise<Mesh> { return Mesh.open(o); }
+
+const FOUNDER_PREFIX = "hromada-founder:";
+const FOUNDER_AAD = utf8("hromada-founder/1");
+const SCRYPT = { N: 1 << 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const founderKey = (password: string, salt: Uint8Array) => {
+  if (typeof password !== "string" || [...password].length < 8) throw new HromadaError("weak_password", "a password of 8 characters or more");
+  return scryptSync(password.normalize("NFC"), salt, 32, SCRYPT);
+};
+
+/**
+ * 5.7.2: the founder's whole state (its issuer key, the mesh's secret, the members it enrolled, the revocations) as one
+ * string sealed with a password (scrypt, AES-256-GCM) - kept somewhere other than this computer, to found the mesh again
+ * when this one is lost (`restoreFounder`). Anyone with the string and the password can let devices into the mesh.
+ * Read from `dir` (the founder's main state); a process holding the mesh open may save meanwhile, which is fine.
+ */
+export function exportFounder(dir: string, password: string): string {
+  const st = load(dir);
+  if (!st?.issuerSeed) throw new HromadaError("not_founder", "only the device that founded the mesh holds its issuer key");
+  const salt = randomBytes(16), iv = randomBytes(12), c = createCipheriv("aes-256-gcm", founderKey(password, salt), iv);
+  c.setAAD(FOUNDER_AAD);
+  const ct = Buffer.concat([c.update(utf8(JSON.stringify(st))), c.final()]);
+  return FOUNDER_PREFIX + b64url(utf8(JSON.stringify({ v: 1, salt: b64url(salt), iv: b64url(iv), ct: b64url(ct), tag: b64url(c.getAuthTag()) })));
+}
+
+/**
+ * 5.7.2: founds the mesh again in `dir` (empty of a mesh) from exportFounder's string, on this computer: open it with
+ * createMesh after. It is the same founder (the same device id), so only one may run - restore when the old one is gone.
+ * Revocations made after the backup come back from the members (the founder takes them from the lists they pass on).
+ */
+export function restoreFounder(backup: string, password: string, o: { dir: string }): void {
+  if (load(o.dir)) throw new HromadaError("other_mesh", `${o.dir} already holds a mesh`);
+  const bad = () => new HromadaError("bad_backup", "not a founder backup, or the wrong password");
+  if (typeof backup !== "string" || !backup.trim().startsWith(FOUNDER_PREFIX)) throw bad();
+  let box: Record<string, unknown>;
+  try { box = JSON.parse(fromUtf8(fromB64url(backup.trim().slice(FOUNDER_PREFIX.length)))) as Record<string, unknown>; } catch { throw bad(); }
+  if (!isObj(box) || box.v !== 1 || [box.salt, box.iv, box.ct, box.tag].some((x) => typeof x !== "string")) throw bad();
+  let st: MeshState;
+  try {
+    const d = createDecipheriv("aes-256-gcm", founderKey(password, fromB64url(box.salt as string)), fromB64url(box.iv as string));
+    d.setAAD(FOUNDER_AAD);
+    d.setAuthTag(fromB64url(box.tag as string));
+    st = JSON.parse(fromUtf8(Buffer.concat([d.update(fromB64url(box.ct as string)), d.final()]))) as MeshState;
+  } catch (e) { if (e instanceof HromadaError) throw e; throw bad(); }
+  if (!isObj(st) || st.v !== 1 || typeof st.issuerSeed !== "string" || typeof st.mesh !== "string") throw bad();
+  withStateLock(o.dir, () => save(o.dir, st));
+}
 
 /**
  * Joins a mesh with an invite: connects to the founder (at the invite's addresses, on the local network, or through its
