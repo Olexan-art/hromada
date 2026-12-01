@@ -2,6 +2,7 @@
 
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
+
 ## Unreleased (5.7.2)
 
 - **Saving the mesh state never blocks a running mesh, and works in an Electron renderer** (an Obsidian plugin). A
@@ -11,7 +12,6 @@ additions (PROTOCOL.md). A new version always talks to the older ones it lists a
   if the file is busy, again in the background (100 ms, doubling up to 2 s) until it is written; on `stop()` a pending
   save gets up to 3 s more. One-off writers (`createMesh`, `joinMesh`, `createInviteOffline`) still wait briefly, with a
   spin where `Atomics.wait` throws. No change to the API or the protocol.
-
 
 ## 5.7.1 - 2026-12-01
 
