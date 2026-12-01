@@ -3,7 +3,7 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## Unreleased (5.7.2)
+## 5.7.2 - 2026-12-01
 
 - **A backup of the founder: `exportFounder(dir, password)` and `restoreFounder(backup, password, { dir })`**. The
   founder's whole state (its issuer key, the mesh's secret, the members it enrolled, the revocations) as one string

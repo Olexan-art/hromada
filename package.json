@@ -1,6 +1,6 @@
 {
   "name": "hromada",
-  "version": "5.7.1",
+  "version": "5.7.2",
   "type": "module",
   "description": "Zero-server encrypted P2P mesh for Node.js and AI agents: Noise XX, AES-256-GCM, invites, RPC, streams, multi-peer files, MCP over the mesh.",
   "license": "Apache-2.0",
