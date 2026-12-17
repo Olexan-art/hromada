@@ -98,15 +98,29 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 - **Там, де обов'язковий незалежний аудит безпеки.** Його ще не було (див. SECURITY.md).
 - **Коли досить звичайного HTTPS API**: один сервер, до якого всі мають доступ, простіший.
 
+## Нове у 5.8
+
+- Два комп'ютери, що дзвонять один одному одночасно з різних адрес, зберігають одне з'єднання (5.7.1 могла втратити
+  обидва).
+- Швидкий рівний потік більше не обривається як «флуд»; дрібні записи йдуть разом (до 7 разів швидше по 512 байтів).
+- Коли з'являється кращий канал, потік або файл на старому доходить до кінця; `PvStream.cut` відрізняє обірваний
+  потік від завершеного.
+- `stop()` відправляє вже записане; `start()` не зависає на порту, який Windows тримає для себе; мережа з DHT
+  стартує одразу й без інтернету; відмова relay приходить одразу.
+- Поруч із LAN-з'єднанням DHT більше не дзвонить тому самому комп'ютеру знову і знову, а коли LAN-з'єднання зникає,
+  DHT-з'єднання повертається за мить (`node.onGone`, `SwarmLink.refresh()`).
+
+Протокол не змінився. Усе в [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
+
 ## Модулі
 
 | Імпорт | Що |
 |---|---|
 | `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` — власник впускає кожен пристрій), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`, `exportFounder` і `restoreFounder` (5.7.2: резервна копія засновника під паролем); `Mesh`: `createInvite` (5.7.2: `until`), `renew` і `untilOf` (5.7.2), `expires`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
 | `hromada/mcp` | `exposeMcp`, `bridgeMcp` (і команди `hromada mcp ...`) |
-| `hromada` | `PeerNode`, ядро: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`; посвідчення; `HromadaError` із `.hint` |
+| `hromada` | `PeerNode`, ядро: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`, `stop(flushMs)` і `onGone` (5.8); посвідчення; `HromadaError` із `.hint` |
 | `hromada/relay` | `startRelay`, `relayDial`, `relayRoom`: запустіть власний relay будь-де, куди мають доступ обидві сторони |
-| `hromada/hyperswarm` | `SwarmLink`, `swarmTopic`, `privateTopic` (потрібен необов'язковий `hyperswarm`) |
+| `hromada/hyperswarm` | `SwarmLink` (5.8: `refresh()`), `swarmTopic`, `privateTopic` (потрібен необов'язковий `hyperswarm`) |
 | `hromada/testing` | `testDevice`, `ISSUER_PUB`, `issue`, `memoryPair`: для ваших власних тестів |
 
 Кожна помилка має стабільний `code` і `hint` з порадою, що робити (`ERROR_HINTS`). Для агентів і LLM:
@@ -117,7 +131,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 133 тести, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 173 тести, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`
