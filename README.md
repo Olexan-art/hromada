@@ -102,15 +102,28 @@ encrypts only its own half, so the network is usually the limit.
 - **Where an independent security audit is required.** There has been none yet (see SECURITY.md).
 - **When a plain HTTPS API is enough** - one server everyone can reach is simpler.
 
+## New in 5.8
+
+- Two computers that dial each other at once from different addresses keep one connection (5.7.1 could lose both).
+- A fast, steady stream is no longer cut as a flood; small writes go out together (up to 7x faster at 512 bytes).
+- When a better link appears, a stream or a file on the old one finishes there; `PvStream.cut` tells a cut stream from
+  a finished one.
+- `stop()` sends what was already written; `start()` no longer hangs on a port Windows keeps for itself; a mesh with
+  the DHT starts at once without internet; a refused relay answers at once.
+- Beside a LAN link, the DHT no longer dials the same computer again and again, and when the LAN link goes the DHT one
+  comes back in a moment (`node.onGone`, `SwarmLink.refresh()`).
+
+No change to the protocol. Everything in [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
+
 ## Modules
 
 | Import | What |
 |---|---|
 | `hromada/mesh` | `createMesh` (5.7.2: `onEnroll` - the owner lets each device in), `joinMesh` (`onWaiting`), `createInviteOffline`, `decodeInvite`, `exportFounder` and `restoreFounder` (5.7.2: a backup of the founder, sealed with a password); `Mesh`: `createInvite` (5.7.2: `until`), `renew` and `untilOf` (5.7.2), `expires`, `serve`, `call`, `callAny`, `members`, `advertise`, `revoke`, `rtt` |
 | `hromada/mcp` | `exposeMcp`, `bridgeMcp` (and the `hromada mcp ...` commands) |
-| `hromada` | `PeerNode`, the core: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`; credentials; `HromadaError` with `.hint` |
+| `hromada` | `PeerNode`, the core: `handle`/`sendMsg`, `call`/`serve`, `openStream`/`onStream`, `sendFile`, `share`/`fetchFile`, `links()`, `stats()`, `stop(flushMs)` and `onGone` (5.8); credentials; `HromadaError` with `.hint` |
 | `hromada/relay` | `startRelay`, `relayDial`, `relayRoom` - run your own relay anywhere both sides can reach |
-| `hromada/hyperswarm` | `SwarmLink`, `swarmTopic`, `privateTopic` (needs the optional `hyperswarm`) |
+| `hromada/hyperswarm` | `SwarmLink` (5.8: `refresh()`), `swarmTopic`, `privateTopic` (needs the optional `hyperswarm`) |
 | `hromada/testing` | `testDevice`, `ISSUER_PUB`, `issue`, `memoryPair` - for your own tests |
 
 Every error has a stable `code` and a `hint` saying what to do (`ERROR_HINTS`). For agents and LLMs: [AGENTS.md](https://github.com/Olexan-art/hromada/blob/main/AGENTS.md)
