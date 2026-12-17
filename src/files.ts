@@ -196,6 +196,12 @@ export class FileService {
       return done(!!d?.ok, d ? (d.ok ? undefined : "checksum") : c.open ? "timeout" : "gone", sent, from * chunk);
     } finally { await fh.close().catch(() => {}); }
   }
+  /** 5.8: whether a transfer runs over this connection, either way. */
+  uses(c: Conn): boolean {
+    for (const r of this.incoming.values()) if (r.conn === c) return true;
+    for (const x of this.waitOn.values()) if (x === c) return true;
+    return false;
+  }
   /** A connection ended: its incoming files close (their parts stay for a resume); when the peer is gone, every wait on it is answered now. */
   connEnded(c: Conn, peerGone: boolean) {
     for (const [k, r] of this.incoming) if (r.conn === c) { this.incoming.delete(k); void this.park(r); }

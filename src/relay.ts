@@ -103,6 +103,7 @@ export function relayDial(node: PeerNode, host: string, port: number, room: stri
     const t = setTimeout(() => { s.destroy(); resolve(null); }, timeoutMs);
     o.signal?.addEventListener("abort", onAbort, { once: true });
     s.once("error", () => { clearTimeout(t); resolve(null); });
+    s.once("close", () => { clearTimeout(t); resolve(null); }); // 5.8: the relay refused (its token, its limits): answered at once
     s.once("connect", () => {
       s.write(o.token ? `${room} ${relayProof(o.token, room)}\n` : room + "\n");
       // 4.0.1: the handshake starts once the relay says the other side is there

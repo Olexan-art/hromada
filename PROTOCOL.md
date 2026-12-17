@@ -89,7 +89,8 @@ A handshake not finished in 10 s ends (`timeout`).
 A credential is UTF-8 JSON, at most 8 KiB, signed by one of the issuers the application trusts (Ed25519 over the exact
 bytes): `{ "v": 2, "owner": <32 hex>, "dev": <b64url Ed25519 device public key>, "exp": <seconds or ms>,
 "name"?: string, "anon"?: true }`. Refusals: `bad_cred` (shape), `bad_csig` (no trusted issuer signed it), `expired`.
-A peer is known by `dev`, never by its address. There is no revocation yet: a credential is valid until `exp`.
+A peer is known by `dev`, never by its address. A credential is valid until `exp`, or until the application
+refuses it (`isRevoked`; a mesh's signed revocation list, section 6).
 
 ## 5. Encrypted frames
 
@@ -188,5 +189,5 @@ path, and answers `fileDone`. A part that does not match is removed.
 - The open hello, hs2 included, is in the clear: a passive observer sees the credentials. The private hello (3.6) hides
   them from passive observers (it refuses peers without hs2); an active prober still learns a listening node's
   credential, as the responder of Noise XX sends it before it knows who the initiator is.
-- Revocation is the application's list (`isRevoked`), checked at the handshake and with every heartbeat, as `exp` is; no
-  revocation list travels in the protocol yet.
+- Revocation is the application's list (`isRevoked`), checked at the handshake and with every heartbeat, as `exp` is; only a
+  mesh (section 6) passes a signed revocation list on by itself.

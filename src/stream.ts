@@ -10,6 +10,21 @@ import { HromadaError, type PeerInfo } from "./proto.js";
 /** One side of a stream: `write(data)` (false when the connection is behind: wait for "drain"), `end()`; events "data", "end". */
 export class PvStream extends EventEmitter {
   ended = false;
+  /** 5.8: true at "end" when the connection went before the other side closed the stream: what came may not be all of it. */
+  cut = false;
+  /** 5.8: small writes of one turn wait for its end and go as one frame: a frame costs a seal, a header and a message */
+  private small: Buffer[] = [];
+  private smallBytes = 0;
+  private turn = false;
+  /** Sends what waits (the library calls it: at the turn's end, before a large write, the stream's end, the node's stop). */
+  sendWaiting() {
+    this.turn = false;
+    if (!this.smallBytes) return;
+    const b = this.small.length === 1 ? this.small[0]! : Buffer.concat(this.small, this.smallBytes);
+    this.small = [];
+    this.smallBytes = 0;
+    if (this.c.open) this.c.sendBinary(4, head(this.id), b);
+  }
   private drainPending = false;
   /** 4.3: what came before anybody listened to "data" (a handler that awaited something first lost it) - up to 16 MB */
   private held: Buffer[] = [];
@@ -37,14 +52,23 @@ export class PvStream extends EventEmitter {
   }
   write(data: Uint8Array): boolean {
     if (this.ended) throw new HromadaError("ended", "the stream has ended");
-    for (let at = 0; at < data.length; at += 1024 * 1024) this.c.sendBinary(4, head(this.id), data.subarray(at, Math.min(data.length, at + 1024 * 1024)));
+    if (data.length < SMALL_WRITE) {
+      this.small.push(Buffer.from(data)); // a copy: the caller may reuse its buffer
+      this.smallBytes += data.length;
+      if (this.smallBytes >= MERGED_MAX) this.sendWaiting();
+      else if (!this.turn) { this.turn = true; setImmediate(() => this.sendWaiting()); }
+    } else {
+      this.sendWaiting();
+      for (let at = 0; at < data.length; at += 1024 * 1024) this.c.sendBinary(4, head(this.id), data.subarray(at, Math.min(data.length, at + 1024 * 1024)));
+    }
     if (!this.c.isBlocked) return true;
     // 4.0.1: one wait for the drain however many writes found the connection behind
     if (!this.drainPending) { this.drainPending = true; void this.c.drained().then(() => { this.drainPending = false; this.emit("drain"); }); }
     return false;
   }
-  end() { if (this.ended) return; this.ended = true; this.c.send({ t: "sclose", id: this.id } as unknown as Msg); this.closeOut(); this.emit("end"); }
+  end() { if (this.ended) return; this.sendWaiting(); this.ended = true; this.c.send({ t: "sclose", id: this.id } as unknown as Msg); this.closeOut(); this.emit("end"); }
 }
+const SMALL_WRITE = 64 * 1024, MERGED_MAX = 256 * 1024;
 const head = (id: number) => { const b = Buffer.allocUnsafe(4); b.writeUInt32BE(id >>> 0, 0); return b; };
 
 export class Streams {
@@ -96,11 +120,18 @@ export class Streams {
     const s = this.open_.get(this.key(c.peer!.dev, id));
     if (s && !s.ended && s.conn === c) s.push(Buffer.from(d)); // 5.0: only over the connection the stream runs on
   }
+  /** 5.8: whether a stream is open over this connection. */
+  uses(c: Conn): boolean {
+    for (const s of this.open_.values()) if (s.conn === c) return true;
+    return false;
+  }
+  /** 5.8: what small writes still wait for their turn's end goes out now (the node stops). */
+  flush() { for (const s of this.open_.values()) s.sendWaiting(); }
   /**
    * The streams of a connection that ended end too. 5.0: only that connection's - when a direct connection replaced a
    * relayed one, streams already opened over the new one were ended with the old one.
    */
   connEnded(c: Conn) {
-    for (const [k, s] of this.open_) if (s.conn === c) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.finish(); } }
+    for (const [k, s] of this.open_) if (s.conn === c) { this.open_.delete(k); if (!s.ended) { s.ended = true; s.cut = true; s.finish(); } }
   }
 }

@@ -53,7 +53,7 @@ sender: `await dropSend(mesh, "nas", "./big.bin")` -> `{ reused, sentBytes }`. C
 
 **Expose only some tools, log calls:** `exposeMcp(mesh, { as, cmd, tools: ["read_file"], onCall: (e) => log(e) })`; CLI
 `--tools read_file --audit calls.jsonl`. `--tools` limits `tools/list` and `tools/call` only: `resources/read`, `prompts/get` and
-other methods pass (planned for 5.4). The bridge pins the server's tools; after a legitimate change: `--accept-tools`.
+other methods pass. The bridge pins the server's tools; after a legitimate change: `--accept-tools`.
 
 **Hide who is in the mesh:** `createMesh({ dir, hideIdentity: true })` on the founder (every member must run 5.1+).
 
@@ -69,7 +69,7 @@ other methods pass (planned for 5.4). The bridge pins the server's tools; after 
   input validation against members. Bodies are JSON values.
 - **Treating `member.name` from `members()` as proof.** A member advertises its name itself; for authorisation use
   `member.dev` (device id) - `exposeMcp`'s `allow` already does.
-- **Expecting addresses.** hromada never gives you a peer's IP. Address peers by device id or name.
+- **Expecting addresses.** Address peers by device id or name. Only `nat: true` (5.7) passes members' addresses on (`mesh.addrsOf`).
 - **Making invites from a second process.** `createInvite` is for the main process; from a script or CLI use
   `createInviteOffline({ dir })` while the main process runs.
 - **Not stopping.** `await mesh.stop()` before exit, or the process keeps sockets and timers open.

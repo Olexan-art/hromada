@@ -11,7 +11,7 @@
 //
 // Members find each other on the local network (discovery), at the founder's addresses from the invite, through an
 // optional relay (both sides wait in a room named by their two device ids and the mesh's secret), and optionally on the
-// public DHT (a private topic). Addresses are never passed between members.
+// public DHT (a private topic). Addresses are passed between members only with `nat` (5.7).
 //
 // Members are addressed by name and by what they can do: `advertise({ caps: ["gpu"] })`, then `callAny({ cap: "gpu" },
 // "infer", body)` - the least busy member with that cap is called, and the next one if it goes or times out.
@@ -500,7 +500,9 @@ export class Mesh {
     if (this.o.dht) {
       const { SwarmLink, privateTopic } = await import("./swarm.js");
       const s = new SwarmLink(this.node, { ...(typeof this.o.dht === "object" ? this.o.dht : {}), topic: privateTopic("pvm:" + this.st.mesh, this.st.secret) });
-      try { await s.start(); this.swarm = s; } catch { /* no hyperswarm here: the other ways still work */ }
+      // 5.8: not waited for: with no internet the first lookup takes 16 s, and the relay and the router wait behind it
+      this.swarm = s;
+      void s.start().catch(() => { if (this.swarm === s) this.swarm = null; /* no hyperswarm here: the other ways still work */ });
     }
     this.lobbyAll();
     if (this.slot === 0 && this.o.nat) await this.startNat();
@@ -998,14 +1000,21 @@ export class Mesh {
     this.membersChanged();
   }
 
+  /** 5.8: the connection (its start) each member was told this one's ad over. */
+  private told = new Map<string, number>();
   private peersChanged(ps: PeerInfo[]) {
     if (this.st.renewals) for (const p of ps) if (this.st.renewals[p.dev]) void this.giveRenewal(p.dev);
-    // to every member at every change: a connection that replaced a duplicate carries none of what went over the old one
+    // once per connection: one that replaced a duplicate carries none of what went over the old one (5.8: not to every
+    // member at every change - in a mesh of ten, one coming and going cost 206 messages)
+    const since = new Map(this.node.links().map((l) => [l.dev, l.since]));
     for (const p of ps) if (p.name !== INVITE_NAME) {
       if (!this.ads.has(p.dev)) this.askAddrs(p.dev);
+      const at = since.get(p.dev);
+      if (at !== undefined && this.told.get(p.dev) === at && this.ads.has(p.dev)) continue;
+      if (at !== undefined) this.told.set(p.dev, at);
       this.node.sendMsg(p.dev, "pvm-ad", this.adBody(!this.ads.has(p.dev)));
     }
-    for (const dev of [...this.ads.keys()]) if (!ps.some((p) => p.dev === dev)) this.ads.delete(dev);
+    for (const dev of [...this.ads.keys()]) if (!ps.some((p) => p.dev === dev)) { this.ads.delete(dev); this.told.delete(dev); }
     this.lobbyAll();
     this.membersChanged();
   }

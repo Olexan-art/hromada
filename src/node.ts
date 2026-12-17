@@ -19,6 +19,10 @@ import { HromadaError, LAN_DISCOVERY_PORT, LAN_PROTO, LINK_RANK, PROTO_CAPS, tim
 
 /** 5.6.1: how long a duplicate connection stays for what is in flight on it (see retire). */
 const RETIRE_MS = 500, RETIRE_MAX_MS = 10_000;
+/** 5.8: how old a connection must be for another address to mean that the peer moved. Two peers that dial each other at
+ * once see different addresses too (two network adapters, a NAT, IPv4 and IPv6): each side then kept another of the two
+ * connections, and both ended. */
+const MOVED_AGE_MS = 5000;
 
 /** 5.0: one connected peer as a panel shows it: how it is reached and what went through the connection. Never an address. */
 export interface PeerLink { dev: string; name: string; link: LinkType; near: boolean; since: number; bytesIn: number; bytesOut: number; streams: number; proto: string[] }
@@ -91,6 +95,7 @@ export class PeerNode {
     this.server = net.createServer((s) => this.adopt(s, isLocalAddress(s.remoteAddress ?? ""), s.remoteAddress ?? "", "direct"));
     const srv = this.server, want = this.o.listenPort ?? 0;
     await new Promise<void>((r) => { const busy = () => srv.listen(0, () => r()); srv.once("error", busy); srv.listen(want, () => { srv.off("error", busy); r(); }); });
+    srv.on("error", () => {}); // 5.8: one connection that could not be taken (out of handles) must not end the program
     this.port = (this.server.address() as net.AddressInfo).port;
     const dport = this.o.discoveryPort ?? LAN_DISCOVERY_PORT;
     if (dport) await this.startDiscovery(dport);
@@ -108,7 +113,18 @@ export class PeerNode {
       this.udp = u;
       u.on("error", () => {}); // a busy port or no network: this computer simply is not found this way
       u.on("message", (msg, rinfo) => this.heard(msg, rinfo.address));
-      await new Promise<void>((r) => u.bind(dport, () => { try { u.setBroadcast(true); } catch { /* no broadcast here */ } r(); }));
+      // 5.8: a port that cannot be had (Windows keeps ranges of them for Hyper-V and WSL) or a stop() meanwhile: no
+      // discovery, and start() goes on - it waited for ever for a bind that had failed
+      const bound = await new Promise<boolean>((r) => {
+        u.once("error", () => r(false));
+        u.once("close", () => r(false));
+        u.bind(dport, () => { try { u.setBroadcast(true); } catch { /* no broadcast here */ } r(true); });
+      });
+      if (!bound || this.udp !== u) {
+        if (this.udp === u) this.udp = null;
+        try { u.close(); } catch { /* closed already */ }
+        return;
+      }
       const announce = () => {
         const me = this.o.self(); if (!me) return;
         const m = Buffer.from(JSON.stringify({ p: "pv-lan", v: LAN_PROTO, d: this.beaconOf(devOf(me)), port: this.port }));
@@ -206,7 +222,7 @@ export class PeerNode {
         // takes the place at once - unless it is a worse kind of link (a relay for a direct one), which waits for the old
         // one to be dead
         const was = this.remoteOf.get(old), now = this.remoteOf.get(x);
-        const moved = !!was && !!now && was !== now && !(ranked && LINK_RANK[old.link] > LINK_RANK[x.link]);
+        const moved = Date.now() - old.openedAt > MOVED_AGE_MS && !!was && !!now && was !== now && !(ranked && LINK_RANK[old.link] > LINK_RANK[x.link]);
         if (!dead && !moved && (ranked ? LINK_RANK[old.link] > LINK_RANK[x.link] : old.tieKey <= x.tieKey)) return this.retire(x);
         // 4.3: the new one takes its place before the old one ends - ended first, the peer looked gone for a moment: its
         // calls were rejected `gone`, onPeers said it had left, and a reconnecting node dialled again (one more duplicate)
@@ -246,7 +262,7 @@ export class PeerNode {
       // 4.3: the calls that went over this connection (not only when the peer is gone: one that replaced a duplicate never
       // carries their answers, and they waited out their timeout)
       for (const [k, cx] of this.callOn) if (cx === x) { this.callOn.delete(k); const w = this.calls.get(k); if (w) { this.calls.delete(k); w(null); } }
-      if (gone && x.peer) this.redialLater(x.peer.dev);
+      if (gone && x.peer) { this.redialLater(x.peer.dev); for (const f of this.goneListeners) safely(() => f(x.peer!.dev), undefined); }
       this.connEnded(x, gone);
     };
     return c;
@@ -266,15 +282,24 @@ export class PeerNode {
     const t0 = Date.now();
     const check = () => {
       if (!x.open || !this.retiring.has(x)) return;
-      const busy = (this.serving.get(x) ?? 0) > 0 || [...this.callOn.values()].includes(x);
-      if ((!busy && Date.now() - t0 >= RETIRE_MS) || Date.now() - t0 >= RETIRE_MAX_MS || this.stopped) x.end("duplicate");
+      // 5.8: a stream or a file runs to its end on the connection it began on, for as long as that one is alive: cut
+      // after half a second, a stream looked finished to its reader and a file failed, with the peer connected all along
+      const work = x.silentMs < 2 * x.pingMs + 1000 && (this.streams.uses(x) || this.files.uses(x) || this.swarm.uses(x) || this.connBusy(x));
+      const busy = work || (this.serving.get(x) ?? 0) > 0 || [...this.callOn.values()].includes(x);
+      if ((!busy && Date.now() - t0 >= RETIRE_MS) || (!work && Date.now() - t0 >= RETIRE_MAX_MS) || this.stopped) x.end("duplicate");
       else setTimeout(check, 50).unref?.();
     };
     setTimeout(check, RETIRE_MS).unref?.();
   }
 
+  /** 5.8, for a layer: whether work of its own runs on this connection (a duplicate being retired waits for it). */
+  protected connBusy(_c: Conn): boolean { return false; }
   /** For a layer: a connection ended (`peerGone`: no other connection to that peer is open). */
   protected connEnded(_c: Conn, _peerGone: boolean) {}
+  private goneListeners = new Set<(dev: string) => void>();
+  /** 5.8: told when a peer left (no connection to it is open) - a transport may then look for it again. Returns the
+   * remover. */
+  onGone(f: (dev: string) => void): () => void { this.goneListeners.add(f); return () => this.goneListeners.delete(f); }
   /** For a layer: a binary block frame (bin1). The core has no use for blocks. */
   protected blockFrame(_c: Conn, _tag: number, _seq: number, _b: Block) {}
   /** The connection to a device, when one is open. */
@@ -456,8 +481,10 @@ export class PeerNode {
     return createHmac("sha256", key).update(dev + "|" + Math.floor(this.now() / 60_000)).digest("base64url").slice(0, 22);
   }
 
-  async stop(): Promise<void> {
+  /** Ends every connection. 5.8: what was written before goes out first, for `flushMs` at most. */
+  async stop(flushMs = 2000): Promise<void> {
     this.stopped = true;
+    this.streams.flush();
     // 4.1: a "bye" first, so peers end in-flight work at once instead of waiting for the socket to close or time out
     for (const c of this.conns) if (c.open) c.send({ t: "bye" } as unknown as Msg);
     this.alive = false;
@@ -465,6 +492,7 @@ export class PeerNode {
     this.remembered.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await Promise.all([...this.conns].map((c) => (c.open ? c.flushed(flushMs) : undefined)));
     for (const c of this.conns) c.end("closed");
     this.udp?.close(); this.udp = null;
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
