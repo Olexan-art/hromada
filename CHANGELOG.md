@@ -18,7 +18,7 @@ on 5.7.2. No change to the wire protocol; a 5.8 node talks to the versions befor
 - **Small writes of one turn go as one frame** (up to 256 KB): 512-byte writes 18 -> 126 MB/s, 4 KB writes 110 -> 235
   MB/s, with less CPU. The stream copies what it is given.
 - **A better link no longer cuts the work on the old one**: a stream, a file being sent or fetched, or a layer's own
-  work (`protected connBusy(conn)`) finishes on the connection it began on while that one is alive; it was cut after
+  work (`protected connBusy(conn)`) finishes on the connection it began on while that one is alive, and the connection ends half a second after the last of it; it was cut after
   half a second, and the reader saw a plain "end". `PvStream.cut` is true at "end" when the connection went before the
   other side closed the stream.
 - **`stop()` sends what was written before it ends the connections** (`stop(flushMs = 2000)`); 61 of 64 MB written

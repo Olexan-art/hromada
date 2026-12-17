@@ -94,12 +94,15 @@ test("5.8: a direct link that replaces a relayed one leaves a stream on the old 
   const writing = (async () => { for (let i = 0; i < 30; i++) { s.write(Buffer.alloc(65536)); await wait(50); } s.end(); })();
   await wait(300);
   await a.n.connect("127.0.0.1", b.n.port);
-  await writing;
-  assert.ok(await until(() => ended));
-  assert.equal(got, 30 * 65536);
-  assert.equal(cut, false);
-  assert.ok(await until(() => b.n.links()[0]?.link === "direct", 15_000), "and the direct link takes over once it is done");
-  await a.n.stop(); await b.n.stop();
+  try {
+    await writing;
+    assert.ok(await until(() => ended));
+    assert.equal(got, 30 * 65536);
+    assert.equal(cut, false);
+    assert.ok(await until(() => b.n.links()[0]?.link === "direct", 15_000), "and the direct link takes over once it is done");
+  } finally {
+    await a.n.stop(); await b.n.stop();
+  }
   // a connection that really dies under a stream: its reader learns it was cut
   const r = await relayed();
   let cut2: boolean | undefined;
