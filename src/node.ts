@@ -280,13 +280,17 @@ export class PeerNode {
   private retire(x: Conn) {
     this.retiring.add(x);
     const t0 = Date.now();
+    let lastBusy = t0;
     const check = () => {
       if (!x.open || !this.retiring.has(x)) return;
       // 5.8: a stream or a file runs to its end on the connection it began on, for as long as that one is alive: cut
       // after half a second, a stream looked finished to its reader and a file failed, with the peer connected all along
       const work = x.silentMs < 2 * x.pingMs + 1000 && (this.streams.uses(x) || this.files.uses(x) || this.swarm.uses(x) || this.connBusy(x));
       const busy = work || (this.serving.get(x) ?? 0) > 0 || [...this.callOn.values()].includes(x);
-      if ((!busy && Date.now() - t0 >= RETIRE_MS) || (!work && Date.now() - t0 >= RETIRE_MAX_MS) || this.stopped) x.end("duplicate");
+      // 5.8: half a second of nothing after the last work, not after the start: the end of a stream (its last bytes,
+      // its close) was still on its way when the side that wrote it ended the connection, and the reader saw a cut
+      if (busy) lastBusy = Date.now();
+      if ((!busy && Date.now() - lastBusy >= RETIRE_MS) || (!work && Date.now() - t0 >= RETIRE_MAX_MS) || this.stopped) x.end("duplicate");
       else setTimeout(check, 50).unref?.();
     };
     setTimeout(check, RETIRE_MS).unref?.();
