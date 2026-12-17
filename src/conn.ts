@@ -13,6 +13,9 @@ import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_C
 
 // ---------- one connection ----------
 
+/** 5.8: from this size on a binary frame is bulk data: not counted against msgsPerSec. */
+const BULK_FRAME = 4096;
+
 /** What a connection needs of its transport: a TCP socket and a Hyperswarm stream both are one. */
 export interface Wire {
   write(b: Uint8Array): unknown;
@@ -23,6 +26,8 @@ export interface Wire {
   /** 3.8: one write for a frame's parts, when the transport has it */
   cork?(): unknown;
   uncork?(): unknown;
+  /** 5.8: bytes written and not sent yet, when the transport tells (stop() lets them go out) */
+  readonly writableLength?: number;
   on(ev: "data", f: (d: Buffer) => void): unknown;
   on(ev: "close" | "error" | "drain", f: (e?: unknown) => void): unknown;
   setNoDelay?(v: boolean): unknown;
@@ -324,7 +329,9 @@ export class Conn {
     // 3.6: a flood of messages from a proved peer ends its connection
     const now = performance.now();
     this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
-    if (--this.tokens < 0) return this.end("rate");
+    // 5.8: not counted: a large binary frame (a stream, a file). What bounds those is the transport's back pressure - a
+    // fast link carries more than msgsPerSec of them, and a steady copy over it was cut as a flood
+    if (!(pt[0] === 0x01 && pt.length >= BULK_FRAME) && --this.tokens < 0) return this.end("rate");
     if (pt[0] === 0x01) {
       // binary frames only once the connection is open; a type this version does not know is a newer peer's: ignored
       if (!this.ready || pt.length < 2) return this.end("bad_frame");
@@ -548,6 +555,12 @@ export class Conn {
     this.send({ t: "hi", caps: [...(this.codec?.caps ?? [])], x: [...this.mine] });
   }
 
+  /** 5.8: resolves when the transport has sent what was written to it (one that does not tell how much waits: at once), or
+   * after `ms`. */
+  async flushed(ms: number): Promise<void> {
+    const t0 = performance.now();
+    while (!this.ended && this.sock.writableLength && performance.now() - t0 < ms) await new Promise((r) => setTimeout(r, 10));
+  }
   end(code: LanCode) {
     if (this.ended) return;
     this.ended = true;

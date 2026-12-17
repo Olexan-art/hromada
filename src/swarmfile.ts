@@ -112,6 +112,11 @@ export class SwarmFiles {
   }
   /** 5.0: which connection each wait went out on. */
   private waitOn = new Map<string, Conn>();
+  /** 5.8: whether something asked for over this connection is still awaited. */
+  uses(c: Conn): boolean {
+    for (const x of this.waitOn.values()) if (x === c) return true;
+    return false;
+  }
   /**
    * Every wait sent over a connection that ended is answered now. 5.0: only those of that connection - when a direct
    * connection replaced a relayed one, the waits already sent over the new one were answered "none" too.

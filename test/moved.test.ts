@@ -39,6 +39,8 @@ test("5.7.1 moved: a peer back from another address takes the place of the old c
     assert.ok(await until(() => A.members().some((m) => m.name === "laptop") && !!remoteSeenBy(A, B.dev)), "connected");
     for (const via of [lan, "127.0.0.1", lan, "127.0.0.1"]) {
       if (remoteSeenBy(A, B.dev) === via) continue;
+      // 5.8: a connection younger than 5 s that another address replaces is taken for a dial from both sides, not a move
+      await new Promise((r) => setTimeout(r, 5200));
       await (B as unknown as Inner).node.connect(via, A.port);
       // the desktop keeps the connection from the new address, and so does the laptop (to the address it dialled)
       assert.ok(await until(() => remoteSeenBy(A, B.dev) === via), `the desktop keeps the laptop's new connection from ${via} (has ${remoteSeenBy(A, B.dev)})`);

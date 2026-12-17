@@ -3,6 +3,38 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.8.0 - unreleased
+
+Found by a review that broke things on purpose: each of these was reproduced first, and `test/review58.test.ts` fails
+on 5.7.2. No change to the wire protocol; a 5.8 node talks to the versions before it as they did.
+
+- **Two members dialling each other at once from different addresses lost both connections** (5.7.1's `moved` rule:
+  with two network adapters, a NAT, or IPv4 and IPv6, each side saw another address and retired the connection the
+  other kept; 17 of 30 tries). Another address now means "moved" only for a connection older than 5 s; a dial from
+  both sides falls to the tie as before.
+- **A steady stream on a fast link was cut as a flood**: every frame counted against `msgsPerSec`, and a copy in 64 KB
+  writes ended with `rate` after about 500 MB. Binary frames of 4 KB and more are not counted (the transport's back
+  pressure bounds them).
+- **Small writes of one turn go as one frame** (up to 256 KB): 512-byte writes 18 -> 126 MB/s, 4 KB writes 110 -> 235
+  MB/s, with less CPU. The stream copies what it is given.
+- **A better link no longer cuts the work on the old one**: a stream, a file being sent or fetched, or a layer's own
+  work (`protected connBusy(conn)`) finishes on the connection it began on while that one is alive; it was cut after
+  half a second, and the reader saw a plain "end". `PvStream.cut` is true at "end" when the connection went before the
+  other side closed the stream.
+- **`stop()` sends what was written before it ends the connections** (`stop(flushMs = 2000)`); 61 of 64 MB written
+  before it were lost.
+- **The DHT beside a LAN link**: a DHT connection that ends as a duplicate is no longer dialled again and again by
+  Hyperswarm until the better link goes; when a peer leaves, the topic is looked up at once (`SwarmLink.refresh()`,
+  `node.onGone(fn)`), so a lost LAN link comes back through the DHT in a moment instead of ten minutes.
+- **Waits that hung**: `start()` with a discovery port the system will not give (Windows keeps ranges for Hyper-V and
+  WSL) never resolved - discovery is now skipped; `relayDial` waited out its whole timeout when the relay closed the
+  socket (a wrong token, full); `createMesh({ dht })` with no internet waited 16 s for the DHT before the relay and the
+  router started - the DHT now starts beside them. The TCP server has an error listener after start.
+- A mesh sends its ad to a member once per connection, not to every member at every change (one of ten leaving and
+  coming back: 206 messages -> 51).
+- Docs: revocation does travel (PROTOCOL 4 and 10); limits for MCP methods other than tools were promised for 5.4 and
+  do not exist - the docs say so now; with `nat` members' addresses are passed on.
+
 ## 5.7.2 - 2026-12-01
 
 - **A backup of the founder: `exportFounder(dir, password)` and `restoreFounder(backup, password, { dir })`**. The
