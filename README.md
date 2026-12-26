@@ -7,7 +7,7 @@
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/hromada/blob/main/package.json)
 [![deps](https://img.shields.io/badge/dependencies-3%20(%40noble)-brightgreen)](https://github.com/Olexan-art/hromada/blob/main/package.json)
 
-English · [Українська](https://github.com/Olexan-art/hromada/blob/main/README.uk.md) · [Docs and examples](https://hromada.pages.dev/hromada/)
+English · [Українська](https://github.com/Olexan-art/hromada/blob/main/docs/README.uk.md) · [Docs and examples](https://hromada.pages.dev/hromada/)
 
 Your laptop, your GPU box and your Raspberry Pi find each other (LAN, NAT holepunching or a relay), prove who they are,
 and talk end-to-end encrypted: calls, streams, files. No server of yours, no open port, no tunnel service, no account.
@@ -29,7 +29,7 @@ console.log(answer);                                                           /
 await gpu.stop(); await home.stop();
 ```
 
-**Examples you can run:** [examples/](examples/) - a home GPU used from a laptop, a file where only the changes travel,
+**Examples you can run:** [examples/](https://github.com/Olexan-art/hromada/tree/main/examples) - a home GPU used from a laptop, a file where only the changes travel,
 workers that cover for each other, a "build done" message; each a whole program of 20-30 lines (`node examples/02-home-gpu-ollama.mjs`).
 
 ## Use a local MCP server from another computer
