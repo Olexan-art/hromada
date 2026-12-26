@@ -3,6 +3,13 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
+## 5.9.1 - 2026-12-27
+
+The code and the protocol are the same as in 5.9.0.
+
+- npm shows the English README: the Ukrainian one is now `docs/README.uk.md`. npm puts every `README*` of the root into the
+  package and had picked the wrong one. Links in the README work on npm too. A test holds both.
+
 ## 5.9.0 - 2026-12-26
 
 `test/review59.test.ts` holds what was found, each reproduced on 5.8.0 first. No change to the wire protocol: a 5.9 node

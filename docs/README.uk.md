@@ -25,7 +25,7 @@ console.log(answer);                                                           /
 await gpu.stop(); await home.stop();
 ```
 
-**Приклади, які можна запустити:** [examples/](examples/) - домашня GPU з ноутбука, файл, де передається лише змінене,
+**Приклади, які можна запустити:** [examples/](https://github.com/Olexan-art/hromada/tree/main/examples) - домашня GPU з ноутбука, файл, де передається лише змінене,
 воркери, що підстраховують один одного, повідомлення «білд готовий»; кожен - ціла програма на 20-30 рядків.
 
 ## Локальний MCP-сервер з іншого комп'ютера
@@ -140,7 +140,7 @@ npx hromada drop send ./video.mp4 --to nas         # після редагува
 ## Розробка
 
 ```sh
-npm ci && npm test        # 195 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 196 тестів, близько хвилини; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 або новіший. Залежності: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (точні версії); `hyperswarm`
