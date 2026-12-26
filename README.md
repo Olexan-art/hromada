@@ -102,6 +102,14 @@ encrypts only its own half, so the network is usually the limit.
 - **Where an independent security audit is required.** There has been none yet (see SECURITY.md).
 - **When a plain HTTPS API is enough** - one server everyone can reach is simpler.
 
+## New in 5.9
+
+- Thousands of small calls in a row no longer lose the connection: past the message limit the peer is slowed down, and
+  every call is answered (`stats().slowed` counts it).
+- The limits on files coming in hold when many are offered at once, and a slot is free again after every ending.
+- A connection opens about five times faster: the handshake uses Node's own crypto, with `@noble` where a runtime lacks
+  it.
+
 ## New in 5.8
 
 - Two computers that dial each other at once from different addresses keep one connection (5.7.1 could lose both).
@@ -113,7 +121,7 @@ encrypts only its own half, so the network is usually the limit.
 - Beside a LAN link, the DHT no longer dials the same computer again and again, and when the LAN link goes the DHT one
   comes back in a moment (`node.onGone`, `SwarmLink.refresh()`).
 
-No change to the protocol. Everything in [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
+No change to the protocol in either. Everything in [CHANGELOG.md](https://github.com/Olexan-art/hromada/blob/main/CHANGELOG.md).
 
 ## Modules
 
@@ -133,7 +141,7 @@ the last review: [docs/AUDIT-5.0.md](https://github.com/Olexan-art/hromada/blob/
 ## Develop
 
 ```sh
-npm ci && npm test        # 170+ tests, about a minute; npm run typecheck, npm run lint, npm run build
+npm ci && npm test        # 190+ tests, about a minute; npm run typecheck, npm run lint, npm run build
 ```
 
 Node 22.15 or later. Dependencies: `@noble/ciphers`, `@noble/curves`, `@noble/hashes` (exact versions); `hyperswarm` only

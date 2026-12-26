@@ -10,7 +10,14 @@ import { MAX_FILE_CHUNK, type FileMeta, type FileResult, type LanOptions } from 
 /** The answers a file transfer waits for (fileReply, fileAck, fileDone), as checked by checkMsg. */
 type FileWaitMsg = { t: string; ok?: boolean; code?: string; have?: number; id?: number; i?: number };
 /** A file coming in: written to `part` (with `side` naming the file), renamed to `path` when it checks out. */
-interface Incoming { conn: Conn; meta: FileMeta; path: string; part: string; side: string; fh: FileHandle | null; overwrite: boolean; writes: Set<Promise<void>>; bad: boolean; hash: ReturnType<typeof createHash>; hashedTo: number; inOrder: boolean; contig: number; done: Set<number>; noted: number; note: Promise<unknown> }
+interface Incoming { conn: Conn; meta: FileMeta; path: string; part: string; side: string; fh: FileHandle | null; overwrite: boolean; writes: Set<Promise<void>>; bad: boolean; hash: ReturnType<typeof createHash>; hashedTo: number; inOrder: boolean; contig: number; done: Set<number>; noted: number; note: Promise<unknown>; /** 5.9: something came since the last look (see IDLE_TICKS) */ active: boolean; idle: ReturnType<typeof setInterval> | null; /** 5.9: stopped before its end (the connection went, the sender gave up); `freed` resolves when its files are closed */ stopped: boolean; freed: Promise<void>; onFreed: () => void }
+
+/**
+ * 5.9: a file of which nothing has come for this long (looks x ms, counted so that a computer's sleep is one look) is put
+ * aside as when its connection ends: the part stays for a resume, the slot is free. A sender that gave up while its
+ * connection stayed open held its slot until the connection went.
+ */
+const IDLE_TICKS = 12;
 
 export class FileService {
   constructor(private o: LanOptions, private conn: (dev: string) => Conn | undefined) {}
@@ -18,6 +25,13 @@ export class FileService {
   // file goes to <path>.part with <path>.part.json naming which file it is, and only a part of the same file is resumed;
   // the part becomes <path> by rename once its size and SHA-256 match. Every file system error is an answer, not a crash.
   incoming = new Map<string, Incoming>();
+  /**
+   * 5.9: what counts against maxFilesPerPeer and maxFiles: every file from its offer until its files are closed - a file
+   * being checked at its end, or put aside, too (they left `incoming` before that work, so more could come in meanwhile).
+   */
+  private slots = new Set<Incoming>();
+  static IDLE_TICK_MS = 10_000;
+  private free(r: Incoming) { this.slots.delete(r); if (r.idle) { clearInterval(r.idle); r.idle = null; } r.onFreed(); }
   fileWaits = new Map<string, (m: FileWaitMsg | null) => void>();
   nextFileId = 1;
   /** A file message from a peer: true when it was one. */
@@ -35,17 +49,29 @@ export class FileService {
     const ok = isU32(f.id) && Number.isSafeInteger(f.size) && f.size >= 0 && f.size <= max && Number.isInteger(f.chunk) && f.chunk > 0 && f.chunk <= MAX_FILE_CHUNK && /^[0-9a-f]{64}$/.test(String(f.sha256));
     if (!ok) return reply(false, { code: Number.isSafeInteger(f.size) && f.size > max ? "too_large" : "bad_offer" });
     const key = dev + "|" + id;
+    // 5.9: a peer back after a cut waits for its stopped transfers to close their files (a moment), then may resume them
+    for (;;) {
+      const stopping = [...this.slots].find((r) => r.stopped && r.conn.peer?.dev === dev);
+      if (!stopping) break;
+      await stopping.freed;
+    }
+    if (!c.open) return;
+    // from here to the slot taken there is no await: offers that come together cannot pass the limits together
     if (this.incoming.has(key)) return reply(false, { code: "duplicate" });
-    let fromPeer = 0; for (const r of this.incoming.values()) if (r.conn === c) fromPeer++;
-    if (fromPeer >= (this.o.maxFilesPerPeer ?? 4) || this.incoming.size >= (this.o.maxFiles ?? 16)) return reply(false, { code: "busy" });
+    // 5.9: by device, not by connection: a peer with a second connection for a moment has one limit
+    let fromPeer = 0; for (const r of this.slots) if (r.conn.peer?.dev === dev) fromPeer++;
+    if (fromPeer >= (this.o.maxFilesPerPeer ?? 4) || this.slots.size >= (this.o.maxFiles ?? 16)) return reply(false, { code: "busy" });
     const meta: FileMeta = { id, name: String(f.name ?? "").slice(0, 300), mime: String(f.mime ?? "").slice(0, 100), size: f.size, sha256: f.sha256, chunk: f.chunk };
     const ans = safely(() => this.o.onFileOffer?.(c.peer!, meta) ?? null, null);
     const path = typeof ans === "string" ? ans : ans && typeof ans.path === "string" ? ans.path : null;
     if (!path) return reply(false, { code: "refused" });
     // 3.7: two transfers never share a path (they would write one .part over the other)
-    for (const r of this.incoming.values()) if (r.path === path) return reply(false, { code: "busy" });
-    const entry: Incoming = { conn: c, meta, path, part: path + ".part", side: path + ".part.json", fh: null, overwrite: typeof ans === "object" && !!ans?.overwrite, writes: new Set(), bad: false, hash: createHash("sha256"), hashedTo: 0, inOrder: true, contig: 0, done: new Set(), noted: 0, note: Promise.resolve() };
-    this.incoming.set(key, entry); // the slot is taken before the first await, so two offers cannot race for it
+    for (const r of this.slots) if (r.path === path) return reply(false, { code: "busy" });
+    let onFreed = () => {};
+    const freed = new Promise<void>((r) => { onFreed = r; });
+    const entry: Incoming = { conn: c, meta, path, part: path + ".part", side: path + ".part.json", fh: null, overwrite: typeof ans === "object" && !!ans?.overwrite, writes: new Set(), bad: false, hash: createHash("sha256"), hashedTo: 0, inOrder: true, contig: 0, done: new Set(), noted: 0, note: Promise.resolve(), active: true, idle: null, stopped: false, freed, onFreed };
+    this.incoming.set(key, entry); this.slots.add(entry); // the slot is taken before the first await, so two offers cannot race for it
+    let fh: FileHandle | null = null;
     const refuse = (code: string) => Object.assign(new Error(code), { pv: code });
     try {
       const st = await lstat(path).catch(() => null);
@@ -66,38 +92,59 @@ export class FileService {
       }
       const fsx = await statfs(dirname(path)).catch(() => null);
       if (fsx && Number(fsx.bavail) * Number(fsx.bsize) < meta.size - have) throw refuse("no_space");
-      const fh = await open(entry.part, pst ? "r+" : "w+");
+      if (this.incoming.get(key) !== entry) { this.free(entry); return; } // the connection ended meanwhile
+      fh = await open(entry.part, pst ? "r+" : "w+");
       entry.contig = entry.noted = have;
-      try { await fh.truncate(have); await writeFile(entry.side, this.noteOf(entry)); }
-      catch (e) { await fh.close().catch(() => {}); throw e; }
+      await fh.truncate(have); await writeFile(entry.side, this.noteOf(entry));
       // the SHA-256 runs as the chunks come (they come in order on one connection), from the part already there
       const buf = Buffer.alloc(Math.min(have, 1024 * 1024));
-      for (let at = 0; at < have;) { const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, have - at), at); if (!bytesRead) break; entry.hash.update(buf.subarray(0, bytesRead)); at += bytesRead; entry.hashedTo = at; }
-      if (!c.open || this.incoming.get(key) !== entry) { await fh.close().catch(() => {}); return; }
+      for (let at = 0; at < have && this.incoming.get(key) === entry;) { const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, have - at), at); if (!bytesRead) break; entry.hash.update(buf.subarray(0, bytesRead)); at += bytesRead; entry.hashedTo = at; }
+      if (!c.open || this.incoming.get(key) !== entry) { if (this.incoming.get(key) === entry) this.incoming.delete(key); await fh.close().catch(() => {}); this.free(entry); return; }
       entry.fh = fh;
+      this.watch(key, entry);
       reply(true, { have });
     } catch (e) {
+      await fh?.close().catch(() => {});
       if (this.incoming.get(key) === entry) this.incoming.delete(key);
+      this.free(entry);
       reply(false, { code: (e as { pv?: string }).pv ?? "io" });
     }
+  }
+  /** 5.9: looks after a file coming in: one that has gone quiet is put aside (see IDLE_TICKS). */
+  private watch(key: string, r: Incoming) {
+    let quiet = 0;
+    r.idle = setInterval(() => {
+      if (r.active || r.writes.size) { r.active = false; quiet = 0; return; }
+      if (++quiet < IDLE_TICKS || this.incoming.get(key) !== r) return;
+      this.incoming.delete(key);
+      this.park(r);
+    }, FileService.IDLE_TICK_MS);
+    r.idle.unref?.();
   }
   private async fileEnd(c: Conn, id: number) {
     const key = c.peer!.dev + "|" + id, r = this.incoming.get(key);
     if (!r || r.conn !== c || !r.fh) { c.send({ t: "fileDone", id, ok: false }); return; }
     this.incoming.delete(key);
+    let ok = false;
+    try { ok = await this.finish(r); } finally { this.free(r); } // 5.9: the slot is free once the file is checked, before the sender is told
+    c.send({ t: "fileDone", id, ok });
+    safely(() => this.o.onFile?.(c.peer!, r.meta, r.path, ok), undefined);
+  }
+  private async finish(r: Incoming): Promise<boolean> {
     await Promise.all([...r.writes]);
     // against the checksum the sender gave: the running SHA-256 when every chunk came in order, else the whole part read
     // back (in steps: the event loop keeps turning)
+    const fh = r.fh!;
     let ok = !r.bad;
     try {
-      if (ok && r.inOrder && r.hashedTo === r.meta.size) ok = r.hash.digest("hex") === r.meta.sha256 && (await r.fh.stat()).size === r.meta.size;
+      if (ok && r.inOrder && r.hashedTo === r.meta.size) ok = r.hash.digest("hex") === r.meta.sha256 && (await fh.stat()).size === r.meta.size;
       else if (ok) {
         const h = createHash("sha256"), buf = Buffer.alloc(1024 * 1024);
         let size = 0;
-        for (;;) { const { bytesRead } = await r.fh.read(buf, 0, buf.length, size); if (!bytesRead) break; h.update(buf.subarray(0, bytesRead)); size += bytesRead; }
+        for (;;) { const { bytesRead } = await fh.read(buf, 0, buf.length, size); if (!bytesRead) break; h.update(buf.subarray(0, bytesRead)); size += bytesRead; }
         ok = size === r.meta.size && h.digest("hex") === r.meta.sha256;
       }
-    } finally { await r.fh.close().catch(() => {}); }
+    } finally { await fh.close().catch(() => {}); }
     if (ok) {
       const st = await lstat(r.path).catch(() => null); // the destination may have appeared meanwhile
       if (st && (!r.overwrite || st.isSymbolicLink() || !st.isFile())) ok = false;
@@ -106,15 +153,15 @@ export class FileService {
     // a part that did not match is not a part of this file: it goes, so the next try starts clean
     if (!ok) await rm(r.part, { force: true }).catch(() => {});
     await rm(r.side, { force: true }).catch(() => {});
-    c.send({ t: "fileDone", id, ok });
-    safely(() => this.o.onFile?.(c.peer!, r.meta, r.path, ok), undefined);
+    return ok;
   }
   chunk(c: Conn, id: number, i: number, data: Uint8Array) {
     const key = c.peer!.dev + "|" + id, r = this.incoming.get(key);
     if (!r || r.conn !== c || !r.fh) return;
+    r.active = true;
     const at = i * r.meta.chunk;
     // 3.8: a chunk is exactly its size (the last one what is left): a short one would move the whole prefix past a hole
-    if (data.length !== Math.min(r.meta.chunk, r.meta.size - at) || at >= r.meta.size && r.meta.size > 0) { this.incoming.delete(key); void this.park(r); return; }
+    if (data.length !== Math.min(r.meta.chunk, r.meta.size - at) || at >= r.meta.size && r.meta.size > 0) { this.incoming.delete(key); this.park(r); return; }
     if (r.inOrder && at === r.hashedTo) { r.hash.update(data); r.hashedTo += data.length; } else r.inOrder = false;
     const p: Promise<void> = r.fh.write(data, 0, data.length, at).then(
       () => {
@@ -132,7 +179,11 @@ export class FileService {
   /** The note beside the part, one write after another (never two at once). */
   private writeNote(r: Incoming) { r.noted = r.contig; const text = this.noteOf(r); r.note = r.note.then(() => writeFile(r.side, text)).catch(() => {}); return r.note; }
   /** A transfer that stops before its end: its writes finish, the part is cut to its whole prefix and the note says so. */
-  private async park(r: Incoming) {
+  private park(r: Incoming) {
+    r.stopped = true;
+    if (r.fh) void this.putAside(r).finally(() => this.free(r)); // else still being opened: its offer closes it and frees the slot
+  }
+  private async putAside(r: Incoming) {
     await Promise.all([...r.writes]);
     try { await r.fh?.truncate(r.contig); await this.writeNote(r); } catch { /* the next offer starts from the note */ }
     await r.fh?.close().catch(() => {});
@@ -204,7 +255,7 @@ export class FileService {
   }
   /** A connection ended: its incoming files close (their parts stay for a resume); when the peer is gone, every wait on it is answered now. */
   connEnded(c: Conn, peerGone: boolean) {
-    for (const [k, r] of this.incoming) if (r.conn === c) { this.incoming.delete(k); void this.park(r); }
+    for (const [k, r] of this.incoming) if (r.conn === c) { this.incoming.delete(k); this.park(r); }
     // 5.0: the waits of that connection end now, the peer gone or not - when a direct connection replaced a relayed one
     // mid-transfer, the sender waited out its whole timeout (30 s) for answers that could no longer come
     for (const [k, w] of this.fileWaits) {
