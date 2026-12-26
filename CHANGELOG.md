@@ -3,7 +3,35 @@
 Package versions (semver of the API) and the wire protocol are separate: the protocol is `pv-lan/1` with negotiated
 additions (PROTOCOL.md). A new version always talks to the older ones it lists as supported.
 
-## 5.8.0 - unreleased
+## 5.9.0 - 2026-12-26
+
+`test/review59.test.ts` holds what was found, each reproduced on 5.8.0 first. No change to the wire protocol: a 5.9 node
+talks to the versions before it as they did.
+
+- **A peer over the message limit is slowed down, not disconnected.** About 5000 small calls in a row used up the burst
+  of 4000 (`limits.msgsPerSec`, `limits.burst`); the receiver ended the connection with `rate`, and the caller read
+  `gone` ("not connected"). Now the receiver stops reading from that peer until there is room again, so its writes wait
+  (ordinary TCP back pressure), and every call is answered over the same connection. An older peer is slowed down the
+  same way. A flood stays bounded: no more than the limit is handled, and the rest waits in the sender, not here. What is
+  let through is 97 % of the rate and 95 % of the burst, so an older caller, which counts the answers with the same
+  limit, is not brought to its own edge. A transport that cannot be paused still ends with `rate` past 32 MB or 65 536
+  pieces waiting. New: `stats().slowed`, how many times a peer was slowed down. The other way round, a receiver before
+  5.9 still disconnects: update the side that serves the calls.
+- **Drop: the limit on files coming in held only one after another.** 40 offers sent together were all taken with a
+  limit of 2 a member (and 8 in all): an offer was counted only after its file work. The slot and the file name are now
+  taken before any waiting, and kept until the transfer's files are closed, the check at the end included. Freed at
+  every ending; new: at once when the member leaves, and when `dropSend` fails half-way (it left its stream open).
+- **`sendFile`: the same limits (`maxFilesPerPeer`, `maxFiles`) count a file until it is checked and closed**, by device
+  and not by connection. A file of which nothing has come for 2 minutes is put aside (its part stays, for a resume): a
+  sender that gave up while its connection stayed open held its slot until the connection ended. A peer back after a cut
+  waits a moment for its stopped files to close, then resumes them.
+- **A connection opens about five times faster**: 26 ms -> 5 ms of work for both sides on one computer, the first one
+  of a process 70 ms -> 15 ms (`bench/handshake.ts`). X25519, ChaCha20-Poly1305, SHA-256, HMAC and the check of Ed25519
+  signatures in the handshake use Node's own crypto. Where a runtime lacks one (Electron has no ChaCha20-Poly1305), `@noble` does it as
+  before. The bytes are the same, and so is what is refused: `test/prim.test.ts` holds the two against each other over the
+  published Noise vectors, handshakes with one on each side, low-order and non-canonical keys, and odd signatures.
+
+## 5.8.0 - 2026-12-17
 
 Found by a review that broke things on purpose: each of these was reproduced first, and `test/review58.test.ts` fails
 on 5.7.2. No change to the wire protocol; a 5.8 node talks to the versions before it as they did.

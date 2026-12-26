@@ -180,7 +180,7 @@ path, and answers `fileDone`. A part that does not match is removed.
 ## 9. Refusal codes
 
 `bad_hello`, `bad_cred`, `bad_csig`, `expired`, `bad_proof`, `self`, `duplicate`, `timeout`, `closed`, `too_large`,
-`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages), `revoked`.
+`bad_frame`, `old_peer`, `too_many` (over the cap of unproved connections), `rate` (a flood of messages; since 5.9 only where the transport cannot be paused, else the peer is read more slowly), `revoked`.
 5.0: an rpc answer (`rpcr`, `ok: false`) carries the handler's own code when it threw a HromadaError (`refused`...), else
 `failed`. 5.7.2: `declined` (the founder's owner did not let the device in). None of them, and no event the library emits, carries an address.
 

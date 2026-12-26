@@ -62,6 +62,9 @@ other methods pass. The bridge pins the server's tools; after a legitimate chang
 
 ## Common mistakes
 
+- **Thousands of calls at once.** A peer reads at most `limits.msgsPerSec` messages a second (2000, bursts of 4000) and runs 64
+  handlers for one caller: past the first it slows the caller down (5.9; an older one disconnects), past the second it
+  answers `busy`. Await calls in small batches, or send lists.
 - **Two processes, one `dir`.** Each identity can be open in one process; pass `slot: "auto"` to the second one (it
   gets identity 1..7). Error `busy`.
 - **Calling a method that is not served yet.** `serve()` before the peer calls; the caller gets `no_method`.

@@ -27,22 +27,27 @@ attacker is expected.
 | Frame before the peer proved itself | 16 KiB |
 | Frame after | 16 MiB (`limits.maxFrame`) |
 | Unproved connections | 32 in all, 4 per address (`limits.maxPending`, `limits.perAddress`) |
-| Messages from one proved peer | 2000 a second, bursts of 4000 (`limits.msgsPerSec`, `limits.burst`) |
+| Messages from one proved peer | 2000 a second, bursts of 4000 (`limits.msgsPerSec`, `limits.burst`); 5.9: past it the peer is not read until there is room again |
 | Bytes waiting to be read | 32 MB, then the socket is paused until under 8 MB |
 | Dials from LAN announcements | 16 at once, 10 s each |
 | Handshake | 10 s |
 | Silence before a connection ends | 45 s (`timings.silentMs`) |
-| Files coming in at once | 4 per peer, 16 in all (`maxFilesPerPeer`, `maxFiles`) |
+| Files coming in at once | 4 per peer, 16 in all (`maxFilesPerPeer`, `maxFiles`); one that goes quiet for 2 minutes is put aside (5.9) |
+| Drops coming in at once (hromada/drop) | 2 per member, 8 in all |
 | Largest file | 20 GB (`maxFileBytes`) |
 | Incoming streams per peer | 64; 16 MB held before a listener reads |
 | MCP sessions per exposed server | 8 (`maxSessions`); 10 s for a stream's header |
 
-A connection over a cap is closed at once (`too_many`, `rate`). Error codes never carry an address.
+A connection over a cap is closed at once (`too_many`); a peer over the message limit is slowed down, and ends with `rate`
+only on a transport that cannot be paused, past 32 MB waiting. Error codes never carry an address.
 
 ## Cryptography
 
 X25519, Ed25519, HKDF-SHA256, ChaCha20-Poly1305 and XChaCha20-Poly1305 from the audited `@noble` libraries (exact
-versions, lockfile); AES-256-GCM from Node's own `node:crypto`. Peers before 3.5 use the library's older handshake (signed
+versions, lockfile); AES-256-GCM from Node's own `node:crypto`. 5.9: in the handshake, X25519, ChaCha20-Poly1305,
+SHA-256, HMAC and Ed25519 verification run on `node:crypto` where it gives the known answers at start, else on `@noble`; a
+shared secret of zeros is refused either way, and what `node:crypto` refuses `@noble` decides, so the rules are the same
+everywhere. Peers before 3.5 use the library's older handshake (signed
 ephemeral keys, PROTOCOL.md section 3); the combination of the two has not been reviewed independently.
 
 ## Reporting a vulnerability
