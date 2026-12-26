@@ -1,5 +1,5 @@
 // hromada: device credentials signed by an issuer (who a peer is; what it may do is the application's decision).
-import { ed25519 } from "@noble/curves/ed25519.js";
+import { prims } from "./prim.js";
 import { b64url, fromB64url, fromUtf8 } from "./util.js";
 import { isObj } from "./checks.js";
 import type { LanCode, LanSelf, PeerInfo } from "./proto.js";
@@ -18,7 +18,7 @@ export function checkPeerCred(cred: string, csig: string, issuers: Uint8Array[],
   let devPub: Uint8Array;
   try { devPub = fromB64url(c.dev); } catch { return { code: "bad_cred" }; }
   if (devPub.length !== 32) return { code: "bad_cred" };
-  if (!issuers.some((pub) => { try { return ed25519.verify(sig, bytes, pub); } catch { return false; } })) return { code: "bad_csig" };
+  if (!issuers.some((pub) => { try { return prims().ed25519Verify(sig, bytes, pub); } catch { return false; } })) return { code: "bad_csig" };
   const exp = c.exp < 1e11 ? c.exp * 1000 : c.exp;
   if (exp <= now) return { code: "expired" };
   return { peer: { dev: b64url(devPub), owner: c.owner, name: typeof c.name === "string" ? c.name.slice(0, 80) : "", ...(c.anon === true ? { anon: true } : {}) }, devPub, exp };

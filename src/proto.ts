@@ -59,7 +59,8 @@ export interface LanLimits {
   maxPending?: number;
   /** of those, from one address, when the transport gives one (4) */
   perAddress?: number;
-  /** messages a second from one proved peer (2000), and the burst allowed (4000); past it the connection ends (`rate`) */
+  /** messages a second from one proved peer (2000), and the burst allowed (4000); past it the peer is
+   * slowed down: nothing more is read from it until there is room again (5.9; its connection ended with `rate` before) */
   msgsPerSec?: number;
   burst?: number;
   /** the largest frame after the handshake, in bytes (16 MiB) */
@@ -82,6 +83,8 @@ export interface LanStats {
   frames: { in: number; out: number };
   bytes: { in: number; out: number };
   rekeys: number;
+  /** 5.9: times a peer was slowed down for sending more messages than `limits.msgsPerSec` */
+  slowed: number;
   refused: Partial<Record<LanCode, number>>;
 }
 
@@ -188,7 +191,7 @@ export const ERROR_HINTS: Readonly<Record<string, string>> = {
   failed: "The peer's handler threw. Look at the peer's own logs.",
   refused: "The other side said no (a used, expired or unknown invite; not the founder; not on the allow list).",
   no_peer: "No connected member has that cap or name. Check `hromada members` and the cap you advertise.",
-  busy: "Every identity in this folder is held by a running process. Pass slot: \"auto\", or stop the other process.",
+  busy: "Everything of that kind is taken. For a mesh folder: a running process holds every identity, pass slot: \"auto\" or stop it. For a call or a file: the peer is at its limit, try again in a moment.",
   bad_invite: "That is not a whole hromada:// invite. Copy the full line again.",
   expired: "The invite (or credential) has expired. Ask the founder for a new one: `hromada invite`.",
   other_mesh: "This folder already holds another mesh. Use another --dir to join a second mesh.",
@@ -220,7 +223,7 @@ export const ERROR_HINTS: Readonly<Record<string, string>> = {
   old_peer: "The peer lacks a protocol addition you require (requireProto / privateHello). Update it.",
   revoked: "The founder revoked this device. It needs a new invite to come back.",
   too_many: "Too many unproved connections at once. Raise limits.maxPending if this is legitimate.",
-  rate: "The peer sent more messages a second than allowed (limits.msgsPerSec).",
+  rate: "More messages a second than allowed (limits.msgsPerSec, limits.burst). Since 5.9 a peer is slowed down instead; only a transport that cannot be paused still ends.",
 };
 /** @deprecated the name before 5.0: HromadaError */
 export const PvlinkError = HromadaError;

@@ -1,25 +1,24 @@
 // hromada: the Noise XX handshake (Noise_XX_25519_ChaChaPoly_SHA256, noiseprotocol.org, revision 34), checked against the
-// cacophony test vectors (test/noise.test.ts). Pure JS over the audited @noble primitives; no state outside the object.
+// cacophony test vectors (test/noise.test.ts). The primitives come from prim.ts (node:crypto, or the audited @noble ones);
+// no state outside the object.
 //
 //   -> e
 //   <- e, ee, s, es
 //   -> s, se
 import { x25519 } from "@noble/curves/ed25519.js";
-import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { hmac } from "@noble/hashes/hmac.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { prims, type Prims } from "./prim.js";
 import { concat, utf8 } from "./util.js";
 
 export const NOISE_XX = "Noise_XX_25519_ChaChaPoly_SHA256";
 const DHLEN = 32, TAGLEN = 16;
 
-function hkdf2(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
-  const temp = hmac(sha256, ck, ikm), o1 = hmac(sha256, temp, new Uint8Array([1]));
-  return [o1, hmac(sha256, temp, concat(o1, new Uint8Array([2])))];
+function hkdf2({ hmac256: hmac }: Prims, ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
+  const temp = hmac(ck, ikm), o1 = hmac(temp, new Uint8Array([1]));
+  return [o1, hmac(temp, concat(o1, new Uint8Array([2])))];
 }
-function hkdf3(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array, Uint8Array] {
-  const temp = hmac(sha256, ck, ikm), o1 = hmac(sha256, temp, new Uint8Array([1])), o2 = hmac(sha256, temp, concat(o1, new Uint8Array([2])));
-  return [o1, o2, hmac(sha256, temp, concat(o2, new Uint8Array([3])))];
+function hkdf3({ hmac256: hmac }: Prims, ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array, Uint8Array] {
+  const temp = hmac(ck, ikm), o1 = hmac(temp, new Uint8Array([1])), o2 = hmac(temp, concat(o1, new Uint8Array([2])));
+  return [o1, o2, hmac(temp, concat(o2, new Uint8Array([3])))];
 }
 
 /**
@@ -33,35 +32,35 @@ export interface NoisePsk { at: readonly number[]; keys: readonly Uint8Array[] }
  * the hello's own challenge, so it differs on every connection and links no two of them. The responder finds the key by
  * computing it for each key it knows.
  */
-export const pskTag = (key: Uint8Array, ch: Uint8Array): string => Buffer.from(hmac(sha256, key, concat(utf8("pv-lan/1 hs3 id"), ch))).subarray(0, 16).toString("base64url");
+export const pskTag = (key: Uint8Array, ch: Uint8Array): string => Buffer.from(prims().hmac256(key, concat(utf8("pv-lan/1 hs3 id"), ch))).subarray(0, 16).toString("base64url");
 export const noiseName = (psk?: NoisePsk) => (psk?.at.length ? `Noise_XX${psk.at.map((a) => "psk" + a).join("+")}_25519_ChaChaPoly_SHA256` : NOISE_XX);
 
 /** A Noise CipherState: ChaChaPoly with the IETF nonce (4 zero bytes, then the 64-bit counter, little-endian). */
 export class CipherState {
   private n = 0n;
-  constructor(private k: Uint8Array | null = null) {}
+  constructor(private k: Uint8Array | null = null, private p: Prims = prims()) {}
   get hasKey() { return this.k !== null; }
   setKey(k: Uint8Array) { this.k = k; this.n = 0n; }
   private nonce() { const b = new Uint8Array(12); new DataView(b.buffer).setBigUint64(4, this.n, true); return b; }
   encrypt(ad: Uint8Array, pt: Uint8Array): Uint8Array {
     if (!this.k) return pt;
-    const ct = chacha20poly1305(this.k, this.nonce(), ad).encrypt(pt); this.n++; return ct;
+    const ct = this.p.seal(this.k, this.nonce(), ad, pt); this.n++; return ct;
   }
   decrypt(ad: Uint8Array, ct: Uint8Array): Uint8Array {
     if (!this.k) return ct;
-    const pt = chacha20poly1305(this.k, this.nonce(), ad).decrypt(ct); this.n++; return pt;
+    const pt = this.p.open(this.k, this.nonce(), ad, ct); this.n++; return pt;
   }
 }
 
 class Symmetric {
-  ck: Uint8Array; h: Uint8Array; cs = new CipherState();
-  constructor(name: string) { const b = utf8(name); this.h = b.length <= 32 ? concat(b, new Uint8Array(32 - b.length)) : sha256(b); this.ck = this.h; }
-  mixHash(d: Uint8Array) { this.h = sha256(concat(this.h, d)); }
-  mixKey(ikm: Uint8Array) { const [ck, k] = hkdf2(this.ck, ikm); this.ck = ck; this.cs.setKey(k); }
-  mixKeyAndHash(ikm: Uint8Array) { const [ck, h, k] = hkdf3(this.ck, ikm); this.ck = ck; this.mixHash(h); this.cs.setKey(k); }
+  ck: Uint8Array; h: Uint8Array; cs: CipherState;
+  constructor(name: string, private p: Prims) { this.cs = new CipherState(null, p); const b = utf8(name); this.h = b.length <= 32 ? concat(b, new Uint8Array(32 - b.length)) : p.sha256(b); this.ck = this.h; }
+  mixHash(d: Uint8Array) { this.h = this.p.sha256(concat(this.h, d)); }
+  mixKey(ikm: Uint8Array) { const [ck, k] = hkdf2(this.p, this.ck, ikm); this.ck = ck; this.cs.setKey(k); }
+  mixKeyAndHash(ikm: Uint8Array) { const [ck, h, k] = hkdf3(this.p, this.ck, ikm); this.ck = ck; this.mixHash(h); this.cs.setKey(k); }
   encryptAndHash(pt: Uint8Array) { const ct = this.cs.encrypt(this.h, pt); this.mixHash(ct); return ct; }
   decryptAndHash(ct: Uint8Array) { const pt = this.cs.decrypt(this.h, ct); this.mixHash(ct); return pt; }
-  split(): [Uint8Array, Uint8Array] { return hkdf2(this.ck, new Uint8Array(0)); }
+  split(): [Uint8Array, Uint8Array] { return hkdf2(this.p, this.ck, new Uint8Array(0)); }
 }
 
 /** The keys a finished handshake gives: what this side sends with and receives with, the remote static key, the hash. */
@@ -79,14 +78,15 @@ export class NoiseXX {
   private re: Uint8Array | null = null;
   private rs: Uint8Array | null = null;
   private step = 0;
+  private readonly p = prims();
   done: NoiseDone | null = null;
   constructor(readonly initiator: boolean, private s: Uint8Array, prologue: Uint8Array, e?: Uint8Array, private psk?: NoisePsk) {
-    this.ss = new Symmetric(noiseName(psk));
-    this.sPub = x25519.getPublicKey(s);
-    this.e = e ?? x25519.utils.randomSecretKey(); this.ePub = x25519.getPublicKey(this.e);
+    this.ss = new Symmetric(noiseName(psk), this.p);
+    this.sPub = this.p.x25519Pub(s);
+    this.e = e ?? x25519.utils.randomSecretKey(); this.ePub = this.p.x25519Pub(this.e);
     this.ss.mixHash(prologue);
   }
-  private dh(priv: Uint8Array, pub: Uint8Array) { return x25519.getSharedSecret(priv, pub); }
+  private dh(priv: Uint8Array, pub: Uint8Array) { return this.p.x25519Shared(priv, pub); }
   /** A psk token at this position, if the pattern has one. */
   private pskAt(pos: number) {
     if (!this.psk?.at.includes(pos)) return;

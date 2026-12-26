@@ -62,3 +62,29 @@ for (const tag of ["v3.6.1", "v3.9.0", "v4.0.0", "v4.3.0"]) {
     }
   });
 }
+
+test("5.9 and v5.7.2 meet: every kind of handshake, and an old peer that makes 9000 quick calls is slowed down, not cut", async (t) => {
+  const dir = extract("v5.7.2");
+  if (!dir) return t.skip("git archive v5.7.2 is not available here");
+  const old = (await import(pathToFileURL(join(dir, "src", "index.ts")).href)) as { PeerNode: typeof PeerNode };
+  const key = new Uint8Array(32).fill(7), psk = { mine: () => key, keys: () => [key], required: true };
+  const kinds: Array<Record<string, unknown>> = [{}, { privateHello: true }, { psk }, { protocol: ["kdf2", "bin1", "rk1", "file1"] }, { protocol: [] }];
+  for (const o of kinds) for (let i = 0; i < 4; i++) {
+    const a = testDevice("new"), b = testDevice("old");
+    const A = new PeerNode({ self: () => a, issuers: [ISSUER_PUB], discoveryPort: 0, ...o }), B = new old.PeerNode({ self: () => b, issuers: [ISSUER_PUB], discoveryPort: 0, ...o });
+    const [wa, wb] = memoryPair();
+    A.adopt(wa); B.adopt(wb); // who starts the Noise handshake is by chance (the challenges): four tries of each kind
+    assert.ok(await until(() => A.peers().length === 1 && B.peers().length === 1), `${JSON.stringify(Object.keys(o))}: new ${A.refused}, old ${B.refused}`);
+    await A.stop(); await B.stop();
+  }
+  const a = testDevice("new"), b = testDevice("old");
+  const A = new PeerNode({ self: () => a, issuers: [ISSUER_PUB], discoveryPort: 0 }), B = new old.PeerNode({ self: () => b, issuers: [ISSUER_PUB], discoveryPort: 0 });
+  t.after(async () => { await B.stop(); await A.stop(); });
+  await A.start();
+  assert.ok(await B.connect("127.0.0.1", A.port));
+  assert.ok(await until(() => A.peers().length === 1));
+  A.serve("echo", () => true, (_p, x) => x);
+  for (let i = 0; i < 9000; i += 20) await Promise.all(Array.from({ length: 20 }, (_, k) => B.call(a.dev, "echo", i + k)));
+  assert.deepEqual([A.refused, B.refused, A.peers().length], [[], [], 1]);
+  assert.ok(A.stats().slowed > 0);
+});

@@ -7,6 +7,7 @@ import { randomBytes } from "@noble/hashes/utils.js";
 import { b64url, concat, fromB64url, fromUtf8, utf8 } from "./util.js";
 import { createCipheriv, createDecipheriv } from "node:crypto";
 import { NoiseXX, pskTag } from "./noise.js";
+import { prims } from "./prim.js";
 import { CORE_CHECKS, isObj, verdictOf, xList } from "./checks.js";
 import { checkPeerCred, devOf } from "./cred.js";
 import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_CAPS, TAG, timingsOf, type Block, type BlockCodec, type FileMeta, type LanCode, type LanSelf, type LinkType, type PeerInfo, type Timings } from "./proto.js";
@@ -15,6 +16,18 @@ import { BUDGET_MS, HANDSHAKE_MS, LAN_PROTO, MAX_FRAME, MAX_HELLO_FRAME, PROTO_C
 
 /** 5.8: from this size on a binary frame is bulk data: not counted against msgsPerSec. */
 const BULK_FRAME = 4096;
+/**
+ * 5.9: a peer over msgsPerSec is slowed down, not disconnected: once its burst is used, nothing more is taken from its
+ * connection until 50 ms' worth of messages has come back. The peer sees an ordinary slow reader (TCP back pressure).
+ */
+const SLOW_BATCH_S = 0.05;
+/**
+ * 5.9: what is let through is a little less than the limit (97 % of the rate, 95 % of the burst): one before 5.9 counts the
+ * answers with the same limit and ends the connection past it, so they must not come to it at the very edge.
+ */
+const SLOW_RATE = 0.97, SLOW_KEEP = 0.05;
+/** 5.9: what may wait for a slowed peer on a transport that cannot be paused; past it the connection ends (`rate`). */
+const SLOW_MAX_BYTES = 32 * 1024 * 1024, SLOW_MAX_PARTS = 65_536;
 
 /** What a connection needs of its transport: a TCP socket and a Hyperswarm stream both are one. */
 export interface Wire {
@@ -114,7 +127,7 @@ export class Conn {
   private sendN = 0n;
   private recvN = 0n;
   private eph = x25519.utils.randomSecretKey();
-  private ephPub = x25519.getPublicKey(this.eph);
+  private ephPub = prims().x25519Pub(this.eph);
   private ch = randomBytes(32);
   private peerHello: { eph: Uint8Array; ch: Uint8Array; devPub: Uint8Array; peer: PeerInfo } | null = null;
   private proved = false;
@@ -130,7 +143,34 @@ export class Conn {
 
   private custom: (t: string) => ((m: Record<string, unknown>) => boolean) | undefined;
   private maxFrame: number;
-  /** 3.6: messages a second, a token bucket: `burst` at once, refilled at `rate` a second; past it the connection ends. */
+  /** 3.6: messages a second, a token bucket: `burst` at once, refilled at `rate` a second; past it the peer waits (5.9). */
+  private slowed: ReturnType<typeof setTimeout> | null = null;
+  private refill() {
+    const now = performance.now();
+    this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.tokensAt) / 1000) * this.rate * SLOW_RATE); this.tokensAt = now;
+  }
+  /**
+   * 5.9: past the limit nothing is read until there is room again. It ended the connection before: a program that made a
+   * few thousand quick calls in a row lost its peer, and read `gone` ("not connected") instead of the cause. What waits
+   * here stays bounded: the socket is not read meanwhile, and a transport that cannot be paused has a cap.
+   */
+  private slowDown() {
+    if (this.slowed || this.ended) return;
+    if (!(this.rate > 0)) return this.end("rate"); // nothing would ever come back
+    this.stat.slowed++;
+    const want = Math.min(this.burst, Math.floor(this.burst * SLOW_KEEP) + Math.max(1, this.rate * SLOW_BATCH_S));
+    this.sock.pause?.();
+    // at most a day at a time: setTimeout takes no more than 2^31 ms
+    this.slowed = setTimeout(() => {
+      this.slowed = null;
+      this.lastRx = Math.max(this.lastRx, performance.now()); // not reading was not the peer's silence
+      if (this.ended) return;
+      this.flow();
+      this.pump();
+    }, Math.min(86_400_000, Math.max(1, Math.ceil(((want - this.tokens) / (this.rate * SLOW_RATE)) * 1000))));
+  }
+  /** 5.9: reads from the socket again, unless something still holds it. */
+  private flow() { if (!this.paused && !this.holds && !this.slowed && !this.ended) this.sock.resume?.(); }
   private rate: number; private tokens: number; private burst: number; private tokensAt = performance.now(); // 5.4: monotonic (a clock set back by NTP stopped the refill)
   /** 3.6: this side opened with a private hello (no credential in the clear); `privateFlow`: this connection runs one. */
   private myPrivate: boolean;
@@ -152,7 +192,7 @@ export class Conn {
   release() {
     if (this.holds === 0 || --this.holds > 0 || this.ended) return;
     this.lastRx = Math.max(this.lastRx, performance.now()); // the time held was not silence
-    if (!this.paused) this.sock.resume?.();
+    this.flow();
     this.pump();
   }
   /**
@@ -167,7 +207,7 @@ export class Conn {
   constructor(private sock: Wire, private me: LanSelf, private issuers: Uint8Array[], private now: () => number, private codec: BlockCodec | null = null, private mine: readonly string[] = PROTO_CAPS, private need: readonly string[] = [], private tm: Timings = timingsOf(), x: ConnExtras = {}) {
     this.custom = x.custom ?? (() => undefined);
     this.maxFrame = x.maxFrame ?? MAX_FRAME;
-    this.rate = x.msgsPerSec ?? 2000; this.burst = x.burst ?? 4000; this.tokens = this.burst;
+    this.rate = x.msgsPerSec ?? 2000; this.burst = Math.max(1, x.burst ?? 4000); this.tokens = this.burst;
     this.psk = x.psk ?? null;
     this.myPrivate = (!!x.privateHello || !!this.psk?.required) && mine.includes("hs2");
     this.isRevoked = x.isRevoked;
@@ -186,7 +226,7 @@ export class Conn {
   }
 
   /** 3.2: what went through this connection (the node adds them up in stats()). */
-  stat = { rxFrames: 0, rxBytes: 0, txFrames: 0, txBytes: 0, rekeys: 0 };
+  stat = { rxFrames: 0, rxBytes: 0, txFrames: 0, txBytes: 0, rekeys: 0, /** 5.9: times the peer was slowed down (msgsPerSec) */ slowed: 0 };
   private frame(payload: Uint8Array) { this.frameParts([payload]); }
   /**
    * 3.8: a frame from its parts without joining them: the length, then each part, corked into one write where the
@@ -274,6 +314,7 @@ export class Conn {
     this.parts.push(d); this.have += d.length;
     // 3.7: a peer that sends faster than this side reads is held at the socket (32 MB waiting at most), not in memory
     if (!this.paused && this.have > 32 * 1024 * 1024 && this.sock.pause) { this.paused = true; this.sock.pause(); }
+    if (this.slowed && !this.sock.pause && (this.have > SLOW_MAX_BYTES || this.parts.length - this.ph > SLOW_MAX_PARTS)) return this.end("rate");
     this.pump();
   }
   private pumping = false;
@@ -288,7 +329,7 @@ export class Conn {
     this.pumping = true;
     try {
       const t0 = performance.now();
-      while (this.have >= 4 && !this.ended && !this.holds) {
+      while (this.have >= 4 && !this.ended && !this.holds && !this.slowed) {
         const h = this.peek(4), len = new DataView(h.buffer, h.byteOffset, 4).getUint32(0);
         if (len > (this.proved ? this.maxFrame : MAX_HELLO_FRAME)) return this.end("too_large");
         if (this.have < 4 + len) return;
@@ -299,7 +340,7 @@ export class Conn {
       }
     } catch { this.end("bad_frame"); } finally {
       this.pumping = false;
-      if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; if (!this.holds) this.sock.resume?.(); }
+      if (this.paused && this.have < 8 * 1024 * 1024 && !this.ended) { this.paused = false; this.flow(); }
     }
   }
   /** 4.2: the first unread chunk's index (a head that moves instead of shift(), which copies the whole queue each time). */
@@ -326,12 +367,11 @@ export class Conn {
     let pt: Uint8Array, m: Msg;
     try { pt = this.unseal(f); } catch { return this.end("bad_frame"); }
     this.lastRx = performance.now();
-    // 3.6: a flood of messages from a proved peer ends its connection
-    const now = performance.now();
-    this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.tokensAt) / 1000) * this.rate); this.tokensAt = now;
+    // 3.6: messages are counted; 5.9: a peer over the limit waits after this one (it was disconnected)
+    this.refill();
     // 5.8: not counted: a large binary frame (a stream, a file). What bounds those is the transport's back pressure - a
     // fast link carries more than msgsPerSec of them, and a steady copy over it was cut as a flood
-    if (!(pt[0] === 0x01 && pt.length >= BULK_FRAME) && --this.tokens < 0) return this.end("rate");
+    if (!(pt[0] === 0x01 && pt.length >= BULK_FRAME) && --this.tokens < 1 + Math.floor(this.burst * SLOW_KEEP)) this.slowDown();
     if (pt[0] === 0x01) {
       // binary frames only once the connection is open; a type this version does not know is a newer peer's: ignored
       if (!this.ready || pt.length < 2) return this.end("bad_frame");
@@ -391,7 +431,7 @@ export class Conn {
         const now = performance.now();
         if (now - lastTick > 2 * this.tm.pingMs) this.lastRx = Math.max(this.lastRx, now - this.tm.silentMs + 5000);
         lastTick = now;
-        if (this.holds) this.lastRx = now; // 5.5: held by a service: not reading is not silence
+        if (this.holds || this.slowed) this.lastRx = now; // 5.5: held by a service: not reading is not silence
         if (now - this.lastRx > this.tm.silentMs) return this.end("timeout");
         // 3.7: a credential that expired, or was revoked, during the connection ends it
         if (this.now() >= this.peerExp) return this.end("expired");
@@ -536,9 +576,9 @@ export class Conn {
     let sig: Uint8Array;
     try { sig = fromB64url(JSON.parse(fromUtf8(f)).sig); } catch { return this.end("bad_proof"); }
     let ok = false;
-    try { ok = ed25519.verify(sig, sha256(concat(utf8(TAG + " proof"), ph.eph, this.ephPub, this.ch)), ph.devPub); } catch { ok = false; }
+    try { ok = prims().ed25519Verify(sig, sha256(concat(utf8(TAG + " proof"), ph.eph, this.ephPub, this.ch)), ph.devPub); } catch { ok = false; }
     if (!ok) return this.end("bad_proof");
-    const shared = x25519.getSharedSecret(this.eph, ph.eph);
+    const shared = prims().x25519Shared(this.eph, ph.eph);
     const [lo, hi] = Buffer.compare(Buffer.from(this.ephPub), Buffer.from(ph.eph)) < 0 ? [this.ephPub, ph.eph] : [ph.eph, this.ephPub];
     const mineFirst = lo === this.ephPub;
     // kdf2 (both sides said it): the keys bound to the whole handshake - both fresh keys, both challenges, both devices -
@@ -567,6 +607,7 @@ export class Conn {
     for (const w of this.waiters.splice(0)) w(); // 4.0: whoever waited for the socket to drain is not left waiting
     clearTimeout(this.hsTimer);
     if (this.beat) clearInterval(this.beat);
+    if (this.slowed) { clearTimeout(this.slowed); this.slowed = null; }
     this.sock.destroy();
     this.onEnd(this, code);
   }

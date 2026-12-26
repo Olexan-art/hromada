@@ -93,10 +93,21 @@ async function isLink(p: string) { try { return (await lstat(p)).isSymbolicLink(
 /** A transfer quiet this long (no chunk, no answer) is dropped: its part removed, its slot freed. */
 export const DROP_IDLE_MS = 60_000;
 
+/** 5.9: transfers one member may have here at once, and all members together; past it an offer is answered `busy`. */
+export const DROP_MAX_PER_MEMBER = 2, DROP_MAX_LIVE = 8;
+
 /** Takes files members drop on this device. Returns a function that stops taking them (transfers under way end). */
 export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the idle limit */ idleMs?: number; /** tests: DROP_MAX_INFLIGHT */ maxInFlight?: number }): () => void {
   const live = new Map<number, Incoming>();
   let nextId = 1, stopped = false;
+  /**
+   * 5.9: a slot is held from the moment an offer is taken until its files are closed and gone or renamed. It was counted
+   * only once an offer had been worked through (links looked at, the earlier copy read, the part opened), so offers sent
+   * together all passed the check - 40 of 40 taken with a limit of 2 - and not while the finished file was being checked.
+   */
+  interface Slot { dev: string; path: string }
+  const slots = new Set<Slot>(), slotOf = new WeakMap<Incoming, Slot>();
+  const free = (x: Incoming) => { slots.delete(slotOf.get(x)!); };
   const credName = (dev: string) => mesh.node.peers().find((p) => p.dev === dev)?.name ?? "";
   const allowed = (dev: string) => !o.from || o.from.includes(dev) || o.from.includes(credName(dev));
   const report = (x: Incoming, ok: boolean, code?: string) => o.onFile?.({ name: x.name, from: x.who, ok, ...(code ? { code } : {}), size: x.size, chunks: x.chunks.length, reused: x.reused });
@@ -105,6 +116,7 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
     if (live.get(x.id) !== x) return;
     live.delete(x.id);
     await x.fh.close().catch(() => {}); await rm(x.part, { force: true }).catch(() => {});
+    free(x);
     report(x, false, code);
   };
   // a sender that went quiet, or left the mesh, before it said done
@@ -113,13 +125,16 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
     for (const x of live.values()) if (!here.has(x.dev) || Date.now() - x.last > idle) void abandon(x, here.has(x.dev) ? "idle" : "gone");
   }, Math.min(5000, Math.max(100, (o.idleMs ?? DROP_IDLE_MS) / 4)));
   sweep.unref?.();
+  // 5.9: a member that left frees its slots at once, not at the next sweep
+  const offGone = mesh.node.onGone((dev) => { for (const x of [...live.values()]) if (x.dev === dev) void abandon(x, "gone"); });
 
   mesh.serve("pvm-drop-offer", (b) => typeof b === "object" && b !== null, async (member, body) => {
     if (stopped || !allowed(member.dev)) throw new HromadaError("refused");
     const b = body as { name?: unknown; size?: unknown; sha256?: unknown; chunks?: unknown };
     if (typeof b.name !== "string" || !Number.isSafeInteger(b.size) || (b.size as number) < 0 || typeof b.sha256 !== "string" || !HEX64.test(b.sha256) || !Array.isArray(b.chunks) || b.chunks.length > MAX_CHUNKS) throw new HromadaError("bad_offer");
     if ((b.size as number) > (o.maxBytes ?? 20e9)) throw new HromadaError("too_large");
-    if ([...live.values()].filter((x) => x.dev === member.dev).length >= 2 || live.size >= 8) throw new HromadaError("busy");
+    const full = () => { let n = 0; for (const s of slots) if (s.dev === member.dev) n++; return n >= DROP_MAX_PER_MEMBER || slots.size >= DROP_MAX_LIVE; };
+    if (full()) throw new HromadaError("busy");
     const chunks = b.chunks as Array<[number, string]>, offs: number[] = [];
     let total = 0;
     for (const c of chunks) {
@@ -129,7 +144,14 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
     if (total !== b.size) throw new HromadaError("bad_offer");
     const name = safeName(b.name), path = join(o.into, name), part = path + ".part";
     // 5.1: one transfer to a file at a time; never through a symbolic link (at the file or at its part)
-    if ([...live.values()].some((x) => x.path === path)) throw new HromadaError("busy");
+    if ([...slots].some((s) => s.path === path)) throw new HromadaError("busy");
+    // 5.9: the slot and the name are taken here, before the first await
+    const slot: Slot = { dev: member.dev, path };
+    slots.add(slot);
+    try { return await take(member, slot, { name, part, total, sha256: b.sha256, chunks, offs }); } catch (e) { slots.delete(slot); throw e; }
+  });
+  const take = async (member: { dev: string; name: string }, slot: Slot, f: { name: string; part: string; total: number; sha256: string; chunks: Array<[number, string]>; offs: number[] }) => {
+    const { path } = slot, { name, part, total, chunks, offs } = f;
     for (const p of [path, part]) { try { if ((await lstat(p)).isSymbolicLink()) throw new HromadaError("bad_path"); } catch (e) { if (e instanceof HromadaError) throw e; } }
     // what this side has already: its earlier copy of the file, cut the same way
     const have = new Map<string, DropChunk>();
@@ -138,9 +160,13 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
     chunks.forEach((c, i) => { if (!have.has(c[1])) need.add(i); });
     // 5.1: the folder and the part are made here, so a file system error is this call's answer, not a crash later
     let fh: Incoming["fh"];
-    try { await mkdir(o.into, { recursive: true }); fh = await open(part, "w"); await fh.truncate(total); } catch { throw new HromadaError("io"); }
+    try { await mkdir(o.into, { recursive: true }); fh = await open(part, "w"); } catch { throw new HromadaError("io"); }
+    const drop = async (code: string) => { await fh.close().catch(() => {}); await rm(part, { force: true }).catch(() => {}); return new HromadaError(code); };
+    try { await fh.truncate(total); } catch { throw await drop("io"); }
+    // 5.9: the sender left, or this side stopped, while the offer was worked through
+    if (stopped || !mesh.node.peers().some((p) => p.dev === member.dev)) throw await drop("refused");
     const id = nextId++ >>> 0;
-    const x: Incoming = { id, dev: member.dev, who: credName(member.dev) || member.name, name, path, part, size: total, sha256: b.sha256, chunks, offs, need: new Set(need), got: 0, reused: chunks.length - need.size, fh, ready: Promise.resolve(true), streamed: false, last: Date.now() };
+    const x: Incoming = { id, dev: member.dev, who: credName(member.dev) || member.name, name, path, part, size: total, sha256: f.sha256, chunks, offs, need: new Set(need), got: 0, reused: chunks.length - need.size, fh, ready: Promise.resolve(true), streamed: false, last: Date.now() };
     if (!need.size) x.done = Promise.resolve({ ok: true }); // nothing to send: no stream comes
     // the chunks this side has go into the part now, from the earlier copy; a failure is kept, never thrown at nobody
     if (x.reused) x.ready = (async () => {
@@ -155,9 +181,10 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
       } finally { await old.close(); }
       return true;
     })().catch(() => false);
+    slotOf.set(x, slot);
     live.set(id, x);
     return { id, need: [...need] };
-  });
+  };
 
   mesh.node.onStream("pvm-drop", (peer, s: PvStream) => {
     let head: Incoming | null = null, buf: Buffer = Buffer.alloc(0), writing: Promise<boolean> = Promise.resolve(true), inFlight = 0, held = false;
@@ -211,16 +238,18 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
     // 5.4: one finish per transfer - set before the first await, so two calls with one id do not both close and rename
     if (x.finishing) throw new HromadaError("busy");
     x.finishing = true;
+    let taken = false; // off `live`, so its slot is freed here and not by abandon()
     x.last = Date.now();
     const fail = async (code: string) => { await abandon(x, code); return { ok: false, code }; };
     try {
       if (!(await x.ready)) return await fail("io");
       for (let t = 0; t < 600 && !x.done; t++) await new Promise((r) => setTimeout(r, 50)); // the stream's last bytes
       const d = await x.done;
+      if (live.get(x.id) !== x) return { ok: false, code: "gone" }; // 5.9: given up meanwhile (and reported)
       if (x.cut) return await fail("cut"); // 5.5: said as it is, even when the sender asks before it saw the stream close
       if (!d?.ok) return await fail(d?.code ?? "missing");
       if (x.need.size) return await fail("missing");
-      live.delete(x.id);
+      live.delete(x.id); taken = true;
       await x.fh.close();
       const h = createHash("sha256");
       for await (const c of createReadStream(x.part)) h.update(c as Buffer);
@@ -237,10 +266,10 @@ export function dropReceive(mesh: Mesh, o: DropReceiveOptions & { /** tests: the
       }
       report(x, true);
       return { ok: true, reused: x.reused };
-    } catch { live.set(x.id, x); return await fail("io"); }
+    } catch { live.set(x.id, x); return await fail("io"); } finally { if (taken) free(x); }
   });
 
-  return () => { stopped = true; clearInterval(sweep); for (const x of [...live.values()]) void abandon(x, "stopped"); };
+  return () => { stopped = true; clearInterval(sweep); offGone(); for (const x of [...live.values()]) void abandon(x, "stopped"); };
 }
 
 // ---------- sending ----------
@@ -294,8 +323,7 @@ export async function dropSend(mesh: Mesh, to: string, file: string, o: { name?:
         if (!s.write(out)) await new Promise<void>((r) => s.once("drain", () => r()));
         for (const i of group) { sentBytes += scan.chunks[i]!.len; sentChunks++; o.onProgress?.({ sentChunks, needChunks: need.length, sentBytes }); }
       }
-    } finally { await fh.close(); }
-    s.end();
+    } finally { await fh.close(); s.end(); } // 5.9: ended on a failure too: the receiver lets go of the transfer at once
   }
   const done = (await mesh.call(m.dev, "pvm-drop-done", { id: offer.id }, { timeoutMs: o.timeoutMs ?? 120_000 })) as { ok: boolean; code?: string };
   if (!done.ok) throw new HromadaError(done.code === "checksum" ? "checksum" : "failed", `the receiver could not keep the file (${done.code})`);
